@@ -5,6 +5,7 @@ import test from 'node:test';
 import express, { type ErrorRequestHandler } from 'express';
 import pg from 'pg';
 import { artifactEditSchema } from '../shared/artifact-edit.js';
+import { deferred } from './fixtures/deferred.js';
 
 test('artifact edits reject empty collections and invalid original indices', () => {
   const base = { type: 'flashcards', title: 'Winter terms', revision: 0 };
@@ -30,9 +31,15 @@ test('deck and roadmap edits preserve progress through reordering and reject sta
   const { HttpError } = await import('../server/http.js');
   const { learningRoutes } = await import('../server/learning.js');
   const app = express();
+  const olderPatchEntered = deferred();
+  const allowOlderPatch = deferred();
   app.use(express.json());
-  app.use((request, response, next) => {
+  app.use(async (request, response, next) => {
     response.locals.account = { id: request.get('x-fixture-user'), settings: { memoryEnabled: false } };
+    if (request.get('x-delay-state-patch')) {
+      olderPatchEntered.resolve();
+      await allowOlderPatch.promise;
+    }
     next();
   });
   app.use(learningRoutes);
@@ -74,10 +81,10 @@ test('deck and roadmap edits preserve progress through reordering and reject sta
         { type: 'roadmap', title: 'Original roadmap', steps }, { completed: [0, 1, 2], expanded: 1 },
       ],
     );
-    async function request(path: string, body: object, status: number, method = 'PATCH', owner = learner.id) {
+    async function request(path: string, body: object, status: number, method = 'PATCH', owner = learner.id, delay = false) {
       const response = await fetch(base + path, {
         method,
-        headers: { 'Content-Type': 'application/json', 'x-fixture-user': owner },
+        headers: { 'Content-Type': 'application/json', 'x-fixture-user': owner, ...(delay ? { 'x-delay-state-patch': '1' } : {}) },
         body: JSON.stringify(body),
       });
       const data = await response.json();
@@ -104,6 +111,7 @@ test('deck and roadmap edits preserve progress through reordering and reject sta
     assert.equal(editedDeck.component.title, 'Updated deck');
     assert.deepEqual(editedDeck.component.cards.map((card: { front: string }) => card.front), ['Card B', 'Card A', 'Fresh question']);
     assert.equal(editedDeck.state.contentRevision, 1);
+    assert.equal(editedDeck.stateVersion, 4);
     assert.equal(editedDeck.state.index, 1);
     assert.equal(editedDeck.state.revealed, false);
     assert.deepEqual(editedDeck.state.schedule, { 0: { interval: retainedReview.interval, dueAt: retainedReview.dueAt } });
@@ -111,8 +119,41 @@ test('deck and roadmap edits preserve progress through reordering and reject sta
     assert.deepEqual(saved.rows, [{ card_index: 0, last_rating: 'easy' }]);
     await request(deckPath, editDeck, 409);
     await request(reviewPath, { cardIndex: 0, rating: 'again', revision: 0 }, 409, 'POST');
-    await request(`/artifacts/${deck.id}`, { state: { index: 0 }, revision: 0 }, 409);
-    await request(`/artifacts/${deck.id}`, { state: { index: 0 }, revision: 1 }, 200);
+    const staleDeck = await request(`/artifacts/${deck.id}`, { state: { index: 0 }, revision: 0, stateVersion: 0 }, 409);
+    assert.equal(staleDeck.code, 'artifact_state_conflict');
+    assert.equal(staleDeck.artifact.stateVersion, editedDeck.stateVersion);
+    const savedDeck = await request(`/artifacts/${deck.id}`, { state: { index: 0 }, revision: 1, stateVersion: editedDeck.stateVersion }, 200);
+    assert.equal(savedDeck.stateVersion, 5);
+
+    const roadmapPath = `/artifacts/${roadmap.id}`;
+    assert.deepEqual((await pool.query('SELECT state_version FROM artifacts WHERE id=$1', [roadmap.id])).rows, [{ state_version: 0 }]);
+    const older = request(roadmapPath, { state: { completed: [0] }, stateVersion: 0 }, 409, 'PATCH', learner.id, true);
+    await olderPatchEntered.promise;
+    const newer = await request(roadmapPath, { state: { completed: [0, 1] }, stateVersion: 0 }, 200);
+    allowOlderPatch.resolve();
+    const conflict = await older;
+    assert.equal(conflict.code, 'artifact_state_conflict');
+    assert.equal(conflict.artifact.stateVersion, 1);
+    assert.deepEqual(conflict.artifact.state.completed, [0, 1]);
+    const outsiderPatch = await request(roadmapPath, { state: { completed: [] }, stateVersion: 1 }, 404, 'PATCH', outsider.id);
+    assert.equal(outsiderPatch.artifact, undefined);
+
+    // Separate tabs are allowed to submit concurrently. Only one write may consume a version.
+    const saveProgress = (state: object) => fetch(base + roadmapPath, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-fixture-user': learner.id },
+      body: JSON.stringify({ state, stateVersion: newer.stateVersion }),
+    });
+    const attempts = await Promise.all([saveProgress({ completed: [0, 1, 2] }), saveProgress({ completed: [] })]);
+    assert.deepEqual(attempts.map(response => response.status).sort(), [200, 409]);
+    const [winner, loser] = await Promise.all(attempts.map(async response => ({
+      status: response.status, data: await response.json(),
+    }))).then(results => [results.find(result => result.status === 200)!, results.find(result => result.status === 409)!]);
+    assert.deepEqual(winner.data, loser.data.artifact);
+    const { rows: [persisted] } = await pool.query('SELECT state_version, state FROM artifacts WHERE id=$1', [roadmap.id]);
+    assert.equal(persisted.state_version, 2);
+    assert.deepEqual(persisted.state.completed, winner.data.state.completed);
+    await request(roadmapPath, { state: { completed: [0, 1, 2] }, stateVersion: persisted.state_version }, 200);
 
     const editedPlan = await request(`/artifacts/${roadmap.id}/content`, {
       type: 'roadmap', title: 'Updated roadmap', revision: 0,
@@ -128,7 +169,23 @@ test('deck and roadmap edits preserve progress through reordering and reject sta
     assert.deepEqual(editedPlan.state.completed, [0, 1]);
     assert.equal(editedPlan.state.expanded, 0);
     assert.equal(editedPlan.state.contentRevision, 1);
+    assert.equal(editedPlan.stateVersion, 4);
+    const staleMilestone = await request(roadmapPath, { state: { completed: [] }, revision: 0, stateVersion: 3 }, 409);
+    assert.equal(staleMilestone.artifact.state.contentRevision, 1);
+    assert.deepEqual(staleMilestone.artifact.state.completed, [0, 1]);
+
+    // Simulate upgrading a populated pre-version database, then run the startup migration twice.
+    await pool.query('DROP TRIGGER artifact_state_version ON artifacts; ALTER TABLE artifacts DROP COLUMN state_version');
+    await migrate();
+    await migrate();
+    const { rows: [migrated] } = await pool.query('SELECT state_version, state FROM artifacts WHERE id=$1', [roadmap.id]);
+    assert.equal(migrated.state_version, 0);
+    assert.deepEqual(migrated.state, editedPlan.state);
+    const afterMigration = await request(roadmapPath, { state: { completed: [] }, revision: 1, stateVersion: 0 }, 200);
+    assert.equal(afterMigration.stateVersion, 1);
+    assert.deepEqual(afterMigration.state.completed, []);
   } finally {
+    allowOlderPatch.resolve();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.end();
     if (previousDatabase === undefined) delete process.env.DATABASE_URL;

@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { providerIds, standardReasoningEfforts, type Funding, type ProviderCapabilities, type ProviderId, type ProviderInfo, type ProviderSelection } from '../shared/protocol';
 import { HttpError } from './http.js';
+import { assertInferenceAllowed, canUseSharedInference, reserveInference } from './inference-access.js';
+import { schemaForProvider, unpackSchemaOptionals } from './provider-output.js';
 import { cachedSiwcConnection, localPlanOrigin, refreshSiwcModels, siwcAccess } from './siwc.js';
 import { planApi, planFailure, planHttpFailure, planReasoningEfforts, type PlanModel } from './siwc-oauth.js';
 
@@ -59,14 +61,23 @@ function isCloudOllamaModel(id: ProviderId, model: string): boolean {
   return id === 'ollama' && /(?:[:-]cloud)(?:$|[\-_.:])/iu.test(model);
 }
 
+export type ProviderErrorCategory = 'provider_error' | 'provider_incomplete' | 'provider_token_limit'
+  | 'provider_refused' | 'provider_filtered' | 'provider_cancelled' | 'provider_timeout'
+  | 'inference_not_authorized' | 'usage_limit_exceeded';
+
 export class ProviderError extends Error {
-  constructor(message: string, readonly status = 502) {
+  constructor(
+    message: string,
+    readonly status = 502,
+    readonly category: ProviderErrorCategory = 'provider_error',
+    readonly retryCount = 0,
+  ) {
     super(message);
     this.name = 'ProviderError';
   }
 }
 
-interface ResolvedProvider {
+export interface ResolvedProvider {
   id: ProviderId;
   name: string;
   url: string;
@@ -75,6 +86,7 @@ interface ResolvedProvider {
   reasoningEffort?: ProviderSelection['reasoningEffort'];
   funding: Funding;
   studyContextCharacters: number;
+  capabilities: ProviderCapabilities;
   accountId?: string;
   chatgptConnectionId?: string;
 }
@@ -116,30 +128,63 @@ export function supportsReasoning(id: ProviderId, model: string): boolean {
   return false;
 }
 
-const contextWindowTokens: Record<string, number> = {
-  'gpt-6-luna': 1_050_000, 'gpt-6.1-terra': 1_050_000, 'gpt-6.2-sol': 1_050_000,
-  'claude-haiku-5-5': 1_000_000, 'claude-sonnet-5': 1_000_000,
-  'gemini-4-argon': 1_000_000, 'gemini-4-hydrogen': 1_000_000,
-  'deepseek-flash': 1_000_000, 'deepseek-v4-pro': 1_000_000,
+const openAiContexts: Record<string, number> = {
+  'gpt-6-luna': 1_050_000,
+  'gpt-6.1-terra': 1_050_000,
+  'gpt-6.1-sol': 1_050_000,
+  'gpt-6.2-sol': 1_050_000,
+  'gpt-6.2-astra': 1_050_000,
+};
+const contextWindowByProvider: Partial<Record<ProviderId, Record<string, number>>> = {
+  openai: openAiContexts,
+  chatgpt: openAiContexts,
+  anthropic: {
+    'claude-haiku-5-5': 1_000_000, 'claude-sonnet-5': 1_000_000, 'claude-sonnet-5-5': 1_000_000,
+  },
+  gemini: {
+    'gemini-4-argon': 1_000_000, 'gemini-4-hydrogen': 1_000_000, 'gemini-3.8-flash': 1_000_000,
+  },
+  deepseek: {
+    'deepseek-flash': 1_000_000, 'deepseek-v4-pro': 1_000_000,
+  },
 };
 
-function getCapabilities(id: ProviderId, model: string): ProviderCapabilities {
+function structuredOutputs(id: ProviderId, model: string, url?: string): ProviderCapabilities['structuredOutputs'] {
+  // Only the configured cloud endpoint and documented model families qualify.
+  if (id === 'openai') {
+    if (Object.hasOwn(openAiContexts, model)
+      || /^(?:gpt-5(?:\.\d+)?(?:-mini|-nano)?|gpt-4o(?:-mini)?|o1|o3(?:-mini)?|o4-mini)(?:-\d{4}-\d{2}-\d{2})?$/u.test(model)
+      && model !== 'gpt-4o-2024-05-13') return 'json-schema';
+    if (/^gpt-(?:4(?:-turbo|-1106-preview|-0125-preview)(?:-|$)|3\.5-turbo(?:-|$))/u.test(model)) return 'json-object';
+  }
+  if (id === 'anthropic' && /^claude-(?:haiku-(?:4-5|5-5)|(?:sonnet|opus)-(?:4-(?:5|6|7|8)|5))(?:-|$)/u.test(model)) return 'json-schema';
+  if (id === 'gemini' && /^gemini-(?:2\.5-(?:flash|pro)|3(?:[.-]|$)|4-(?:argon|hydrogen))(?:[\w.-]*)$/u.test(model)) return 'json-schema';
+  if (id === 'deepseek' && /^(?:deepseek-chat|deepseek-reasoner|deepseek-flash|deepseek-v4-[\w-]+)$/u.test(model)) return 'json-object';
+  if (id === 'ollama' && url && !isCloudOllamaModel(id, model)) return 'json-schema';
+  // LM Studio support depends on the installed model and inference engine.
+  if (id === 'lmstudio' && url && model && model === process.env.LMSTUDIO_MODEL?.trim()
+    && process.env.LMSTUDIO_STRUCTURED_OUTPUTS === 'true') return 'json-schema';
+  return 'prompt-json';
+}
+
+function getCapabilities(id: ProviderId, model: string, url?: string): ProviderCapabilities {
+  const windows = contextWindowByProvider[id];
   return {
     text: true,
     streaming: true,
-    structuredOutputs: 'validated',
+    structuredOutputs: structuredOutputs(id, model, url),
     reasoningEffort: supportsReasoning(id, model),
     webSearch: false,
     imageUnderstanding: false,
     nativeFiles: false,
     toolCalling: false,
     multimodal: false,
-    contextWindowTokens: Object.hasOwn(contextWindowTokens, model) ? contextWindowTokens[model] : undefined,
+    contextWindowTokens: windows && Object.hasOwn(windows, model) ? windows[model] : undefined,
     studyContextCharacters: id !== 'chatgpt' && configs[id].urlEnv ? 11_000 : 30_000,
   };
 }
 
-export function getProviderCatalog(): ProviderInfo[] {
+export function getProviderCatalog(sharedAllowed = true): ProviderInfo[] {
   return providerIds.filter((id): id is StandardProviderId => id !== 'chatgpt').map((id) => {
     const config = configs[id];
     const configuredModel = process.env[config.modelEnv]?.trim() ?? '';
@@ -148,17 +193,18 @@ export function getProviderCatalog(): ProviderInfo[] {
     const requiresKey = config.funding === 'user-key';
     const hasServerKey = Boolean(process.env[config.keyEnv]?.trim());
     const url = baseUrl(id, config);
+    const funding = hasServerKey && requiresKey ? 'server-key' : endpointFunding(config, url);
     return {
       id,
       name: config.name,
       models,
       defaultModel,
-      enabled: Boolean(url && (!requiresKey || hasServerKey)),
+      enabled: Boolean(url && (!requiresKey || hasServerKey) && (sharedAllowed || funding === 'user-key')),
       requiresKey,
-      acceptsUserKey: requiresKey || Boolean(config.acceptsUserKey && url),
-      funding: hasServerKey && requiresKey ? 'server-key' : endpointFunding(config, url),
-      capabilities: getCapabilities(id, defaultModel),
-      modelCapabilities: Object.fromEntries(models.map((model) => [model, getCapabilities(id, model)])),
+      acceptsUserKey: requiresKey || Boolean(config.acceptsUserKey && url && sharedAllowed),
+      funding,
+      capabilities: getCapabilities(id, defaultModel, url),
+      modelCapabilities: Object.fromEntries(models.map((model) => [model, getCapabilities(id, model, url)])),
     };
   });
 }
@@ -174,7 +220,7 @@ function getPlanCapabilities(model?: PlanModel): ProviderCapabilities {
 }
 
 export async function getAccountProviderCatalog(userId: string): Promise<ProviderInfo[]> {
-  const catalog = getProviderCatalog();
+  const catalog = getProviderCatalog(await canUseSharedInference(userId));
   if (!localPlanOrigin()) return catalog;
   const connection = await cachedSiwcConnection(userId).catch(() => undefined);
   const models = connection?.models ?? [];
@@ -202,6 +248,7 @@ export function resolveProvider(selection: ProviderSelection, accountId?: string
       id, name: 'ChatGPT plan', url: planApi, model, accountId, chatgptConnectionId, funding: 'chatgpt-plan',
       reasoningEffort: selection.reasoningEffort,
       studyContextCharacters: getCapabilities(id, model).studyContextCharacters,
+      capabilities: getCapabilities(id, model),
     };
   }
   const config = configs[id];
@@ -218,20 +265,30 @@ export function resolveProvider(selection: ProviderSelection, accountId?: string
     throw new ProviderError(`${config.name} uses the credentials configured by this instance.`, 400);
   }
   if (userKey && !apiKeyPattern.test(userKey)) throw new ProviderError('Enter a valid API key.', 400);
+  if (selection.credentialSource === 'instance' && userKey) {
+    throw new ProviderError('Choose either your own API key or instance-managed access.', 400);
+  }
+  if (selection.credentialSource === 'user' && !userKey) {
+    throw new ProviderError(`Reconnect your API key for ${config.name} in Settings.`, 403, 'inference_not_authorized');
+  }
   const key = userKey || process.env[config.keyEnv]?.trim();
   if (config.funding === 'user-key' && !key) {
     throw new ProviderError(`Connect an API key for ${config.name} in Settings first.`, 400);
   }
 
   let funding: Funding = endpointFunding(config, url);
-  if (userKey) funding = 'user-key';
+  if (userKey && config.funding === 'user-key') funding = 'user-key';
   else if (key && config.funding === 'user-key') funding = 'server-key';
+  if (!userKey && (config.funding === 'user-key' || config.acceptsUserKey) && selection.credentialSource !== 'instance') {
+    throw new ProviderError(`Choose instance-managed access or reconnect your API key for ${config.name} in Settings.`, 403, 'inference_not_authorized');
+  }
   const reasoningEffort = standardReasoningEfforts.find(level => level === selection.reasoningEffort);
+  const capabilities = getCapabilities(id, model, url);
 
   return {
-    id, name: config.name, url, model, key, funding,
+    id, name: config.name, url, model, key, funding, accountId, capabilities,
     reasoningEffort: supportsReasoning(id, model) ? reasoningEffort : undefined,
-    studyContextCharacters: getCapabilities(id, model).studyContextCharacters,
+    studyContextCharacters: capabilities.studyContextCharacters,
   };
 }
 
@@ -246,34 +303,52 @@ function providerHeaders(provider: ResolvedProvider): Record<string, string> {
   return headers;
 }
 
-function providerRequest(provider: ResolvedProvider, system: string, messages: ModelMessage[], responseSchema?: Record<string, unknown>) {
+export function defaultOutputTokens(id: ProviderId, contextWindowTokens?: number): number {
+  return (id === 'openai' || id === 'chatgpt') && contextWindowTokens ? 6500 : 4200;
+}
+
+export function serializeProviderSchema(provider: ResolvedProvider, schema: Record<string, unknown>): Record<string, unknown> | undefined {
+  return provider.capabilities.structuredOutputs === 'json-schema' ? schemaForProvider(provider.id, schema) : undefined;
+}
+
+function providerRequest(provider: ResolvedProvider, system: string, messages: ModelMessage[], maxOutputTokens: number, schema?: Record<string, unknown>) {
   const { id, model, reasoningEffort } = provider;
   if (id === 'chatgpt') {
+    // The ChatGPT plan preview rejects the API-key Responses max_output_tokens field.
     return {
       path: '/responses',
-      body: { model, instructions: system, input: messages, store: false, stream: true, ...(reasoningEffort && { reasoning: { effort: reasoningEffort } }) },
+      body: { model, instructions: system, input: messages, store: false, stream: true,
+        ...(reasoningEffort && { reasoning: { effort: reasoningEffort } }) },
     };
   }
   if (id === 'anthropic') {
-    const effort = reasoningEffort ? { thinking: { type: 'adaptive' }, output_config: { effort: reasoningEffort } } : {};
-    return { path: '/messages', body: { model, system, messages, stream: true, max_tokens: 4200, ...effort } };
+    const outputConfig = {
+      ...(reasoningEffort && { effort: reasoningEffort }),
+      ...(schema && { format: { type: 'json_schema', schema } }),
+    };
+    return {
+      path: '/messages',
+      body: {
+        model, system, messages, stream: true, max_tokens: maxOutputTokens,
+        ...(reasoningEffort && { thinking: { type: 'adaptive' } }),
+        ...(Object.keys(outputConfig).length && { output_config: outputConfig }),
+      },
+    };
   }
 
-  const body: Record<string, unknown> = { model, messages: [{ role: 'system', content: system }, ...messages], stream: true };
-  if (id === 'openai') {
-    body.max_completion_tokens = 6500;
+  const body: Record<string, unknown> = {
+    model, messages: [{ role: 'system', content: system }, ...messages], stream: true,
+    [id === 'openai' ? 'max_completion_tokens' : 'max_tokens']: maxOutputTokens,
+  };
+  if (id === 'openai' || id === 'ollama') body.stream_options = { include_usage: true };
+  if (schema) {
+    body.response_format = { type: 'json_schema', json_schema: { name: 'study_tutor', schema,
+      ...((id === 'openai' || id === 'gemini') && { strict: true }) } };
+  } else if (provider.capabilities.structuredOutputs !== 'prompt-json') {
     body.response_format = { type: 'json_object' };
-  } else {
-    body.max_tokens = 4200;
   }
-  if (id === 'deepseek') {
-    body.response_format = { type: 'json_object' };
-    if (!reasoningEffort && supportsReasoning(id, model)) body.reasoning_effort = 'none';
-  }
+  if (id === 'deepseek' && !reasoningEffort && supportsReasoning(id, model)) body.reasoning_effort = 'none';
   if (id === 'ollama') {
-    body.response_format = responseSchema
-      ? { type: 'json_schema', json_schema: { name: 'study_tutor', schema: responseSchema } }
-      : { type: 'json_object' };
     body.temperature = 0.25;
     // Boolean-only Qwen 3 models can spend most of a small completion budget on hidden thinking.
     if (/(?:^|\/)qwen3(?::|$)/u.test(model)) body.reasoning_effort = 'none';
@@ -296,39 +371,83 @@ function checkedResponse(response: Response, provider: ResolvedProvider) {
     case 402:
       throw new ProviderError(`${provider.name} requires available credits for this model.`, 422);
     case 429:
-      throw new ProviderError(`${provider.name} rate or quota limit reached.`, 429);
+      throw new ProviderError(`${provider.name} rate or quota limit reached.`, 429, 'usage_limit_exceeded');
     default:
       throw new ProviderError(`${provider.name} returned an upstream error (${response.status}).`);
   }
 }
 
+type ApiUsage = {
+  prompt_tokens?: unknown;
+  completion_tokens?: unknown;
+  input_tokens?: unknown;
+  output_tokens?: unknown;
+  total_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  cache_read_input_tokens?: unknown;
+};
+
+type TextBlock = { type?: string; text?: unknown; refusal?: unknown };
+type ChatCompletionChoice = {
+  delta?: { content?: unknown; refusal?: unknown };
+  message?: { content?: unknown; refusal?: unknown };
+  finish_reason?: unknown;
+};
 type ApiEvent = {
   type?: string;
   error?: unknown;
   code?: unknown;
   response?: {
+    status?: string;
     error?: { code?: unknown };
     incomplete_details?: { reason?: unknown };
-    output?: { type?: string; role?: string; content?: { type?: string; text?: unknown }[] }[];
+    output?: { type?: string; role?: string; content?: TextBlock[] }[];
+    usage?: ApiUsage;
   };
-  choices?: { delta?: { content?: unknown }; message?: { content?: unknown }; finish_reason?: string }[];
-  delta?: string | { type?: string; text?: unknown };
-  content?: { type?: string; text?: unknown }[];
+  choices?: ChatCompletionChoice[];
+  delta?: string | { type?: string; text?: unknown; stop_reason?: unknown };
+  part?: TextBlock;
+  content?: TextBlock[];
+  stop_reason?: unknown;
+  message?: { usage?: ApiUsage };
+  usage?: ApiUsage;
   data?: { id?: unknown }[];
 };
 
-class ResponseStreamInterrupted extends Error {}
-
-function parseEvent(data: string): ApiEvent | null {
-  if (data === '[DONE]') return null;
-  try {
-    return JSON.parse(data) as ApiEvent | null;
-  } catch {
-    throw new ProviderError('The model service returned an invalid response.');
-  }
+export interface GenerationUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
 }
 
-async function* responseEvents(response: Response, allowUnterminatedEvent = false): AsyncGenerator<string> {
+export interface GenerationResult {
+  text: string;
+  completion: 'completed';
+  usage?: GenerationUsage;
+  retryCount: number;
+}
+
+export interface GenerationOptions {
+  responseSchema?: Record<string, unknown>;
+  maxOutputTokens?: number;
+  timeoutMs?: number;
+}
+
+class ResponseStreamInterrupted extends Error {}
+
+const doneEvent = '[DONE]';
+
+function parseEvent(data: string): ApiEvent {
+  try {
+    const event: unknown = JSON.parse(data);
+    if (event && typeof event === 'object' && !Array.isArray(event)) return event as ApiEvent;
+  } catch {
+    // Avoid leaking the provider payload.
+  }
+  throw new ProviderError('The model service returned an invalid response event.');
+}
+
+async function* responseEvents(response: Response, signal: AbortSignal, allowUnterminatedEvent = false): AsyncGenerator<string> {
   const reader = response.body?.getReader();
   if (!reader) return;
   const decoder = new TextDecoder();
@@ -336,10 +455,14 @@ async function* responseEvents(response: Response, allowUnterminatedEvent = fals
   let trailingCR = false;
   let data: string[] = [];
   let eventSize = 0;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
 
   try {
     while (true) {
+      signal.throwIfAborted();
       const chunk = await reader.read().catch(cause => { throw new ResponseStreamInterrupted('The response connection closed.', { cause }); });
+      signal.throwIfAborted();
       if (chunk.done && !allowUnterminatedEvent) break;
       const decoded = decoder.decode(chunk.value, { stream: !chunk.done });
       if (decoded) {
@@ -359,6 +482,7 @@ async function* responseEvents(response: Response, allowUnterminatedEvent = fals
           if (eventSize > maxResponseCharacters) throw new ProviderError('The model service returned an oversized event.');
           data.push(value);
         } else if (line.length === 0 && data.length) {
+          signal.throwIfAborted();
           yield data.join('\n');
           data = [];
           eventSize = 0;
@@ -370,14 +494,79 @@ async function* responseEvents(response: Response, allowUnterminatedEvent = fals
       if (buffer.length > maxResponseCharacters) throw new ProviderError('The model service returned an oversized event.');
       if (chunk.done) break;
     }
-    if (allowUnterminatedEvent && data.length) yield data.join('\n');
+    if (allowUnterminatedEvent && data.length) {
+      signal.throwIfAborted();
+      yield data.join('\n');
+    }
   } finally {
+    signal.removeEventListener('abort', cancel);
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
 
-async function readChatGPTStream(response: Response, onText?: (delta: string) => void): Promise<string> {
+function counted(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : undefined;
+}
+
+function updateUsage(provider: ProviderId, previous: GenerationUsage | undefined, usage?: ApiUsage): GenerationUsage | undefined {
+  if (!usage || typeof usage !== 'object') return previous;
+  let inputTokens = counted(usage.input_tokens ?? usage.prompt_tokens);
+  if (provider === 'anthropic' && inputTokens !== undefined) {
+    inputTokens += (counted(usage.cache_creation_input_tokens) ?? 0) + (counted(usage.cache_read_input_tokens) ?? 0);
+  }
+  inputTokens ??= previous?.inputTokens;
+  const outputTokens = counted(usage.output_tokens ?? usage.completion_tokens) ?? previous?.outputTokens;
+  const totalTokens = counted(usage.total_tokens) ?? (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined);
+  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return previous;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+function collectText(onText?: (delta: string) => void) {
+  let content = '';
+  return {
+    append(delta: unknown) {
+      if (typeof delta !== 'string' || !delta) return;
+      content += delta;
+      if (content.length > maxResponseCharacters) throw new ProviderError('The model response exceeded the allowed size.');
+      onText?.(delta);
+    },
+    complete(providerName: string, final = content) {
+      if (final.length > maxResponseCharacters) throw new ProviderError('The model response exceeded the allowed size.');
+      if (!final.trim()) throw new ProviderError(`${providerName} returned no tutor text. Choose a different model or reasoning effort.`);
+      if (!content) onText?.(final);
+      return final;
+    },
+  };
+}
+
+const stopMessages = {
+  provider_token_limit: 'reached its output limit. Ask for a shorter reply or choose a model with more output space.',
+  provider_refused: 'declined to answer this request.',
+  provider_filtered: 'stopped the reply due to a content restriction.',
+  provider_cancelled: 'cancelled the reply.',
+  provider_incomplete: 'stopped before finishing the reply. Try the request again.',
+  provider_error: 'could not finish the response.',
+} as const;
+
+function providerStop(name: string, category: keyof typeof stopMessages): ProviderError {
+  return new ProviderError(`${name} ${stopMessages[category]}`, 502, category);
+}
+
+type ResponseData = { text: string; usage?: GenerationUsage };
+
+function textBlocks(blocks: unknown, type: string): string {
+  return Array.isArray(blocks) ? blocks.map(block => block?.type === type && typeof block.text === 'string' ? block.text : '').join('') : '';
+}
+
+function chatgptIncomplete(response: ApiEvent['response']): never {
+  const reason = response?.incomplete_details?.reason;
+  if (reason === 'max_output_tokens') throw providerStop('ChatGPT', 'provider_token_limit');
+  if (reason === 'content_filter') throw providerStop('ChatGPT', 'provider_filtered');
+  throw providerStop('ChatGPT', 'provider_incomplete');
+}
+
+async function readChatGPTStream(response: Response, signal: AbortSignal, onText?: (delta: string) => void): Promise<ResponseData> {
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   // The direct ChatGPT route can omit Content-Type. The event reader still requires response.completed.
   if (mediaType && mediaType !== 'text/event-stream') {
@@ -385,60 +574,145 @@ async function readChatGPTStream(response: Response, onText?: (delta: string) =>
     throw new ProviderError('ChatGPT returned an unexpected response format. Try the request again.');
   }
 
-  let content = '';
-  for await (const data of responseEvents(response)) {
-    if (data === '[DONE]') break;
+  const collector = collectText(onText);
+  for await (const data of responseEvents(response, signal)) {
+    if (data === doneEvent) break;
     const event = parseEvent(data);
-    if (!event || typeof event !== 'object' || (typeof event.type !== 'string' && !event.error)) {
+    if (typeof event.type !== 'string' && !event.error) {
       throw new ProviderError('ChatGPT returned an invalid response event. Try the request again.');
     }
-    if (event.type === 'response.failed' || event.type === 'error' || event.error) {
+    const status = event.response?.status;
+    if (event.type === 'response.failed' || event.type === 'error' || event.error || status === 'failed') {
       const code = event.response?.error?.code ?? event.code;
-      throw planFailure(0, typeof code === 'string' ? code : undefined);
+      const error = planFailure(0, typeof code === 'string' ? code : undefined);
+      throw new ProviderError(error.message, error.status, error.status === 429 ? 'usage_limit_exceeded' : 'provider_error');
     }
-    if (event.type === 'response.incomplete') {
-      const reason = event.response?.incomplete_details?.reason;
-      if (reason === 'max_output_tokens') throw new ProviderError('ChatGPT reached its output limit. Try asking for a shorter reply.');
-      if (reason === 'content_filter') throw new ProviderError('ChatGPT stopped the reply due to a content restriction.');
-      throw new ProviderError('ChatGPT stopped before finishing the reply. Try the request again.');
+    if (event.type === 'response.incomplete' || status === 'incomplete') chatgptIncomplete(event.response);
+    if (event.type === 'response.cancelled' || status === 'cancelled') throw providerStop('ChatGPT', 'provider_cancelled');
+    if (event.type === 'response.refusal.delta' || event.type === 'response.refusal.done' || event.part?.type === 'refusal') {
+      throw providerStop('ChatGPT', 'provider_refused');
     }
     if (event.type === 'response.completed') {
-      if (!content.trim()) {
-        const output = event.response?.output;
-        content = Array.isArray(output) ? output.flatMap(item => item?.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)
-          ? item.content.flatMap(part => part?.type === 'output_text' && typeof part.text === 'string' ? [part.text] : [])
-          : []).join('') : '';
-        if (!content.trim()) throw new ProviderError('ChatGPT returned no tutor text. Choose a different model.');
-        onText?.(content);
+      if (status && status !== 'completed') throw providerStop('ChatGPT', 'provider_incomplete');
+      const output = event.response?.output;
+      const messages = Array.isArray(output) ? output.filter(item => item?.type === 'message' && item.role === 'assistant') : undefined;
+      if (messages?.some(item => Array.isArray(item.content) && item.content.some(part => part?.type === 'refusal'))) {
+        throw providerStop('ChatGPT', 'provider_refused');
       }
-      return content;
+      const final = messages?.map(item => textBlocks(item.content, 'output_text')).join('');
+      return { text: collector.complete('ChatGPT', final), usage: updateUsage('chatgpt', undefined, event.response?.usage) };
     }
-    const delta = contentFor('chatgpt', event, true);
-    if (!delta) continue;
-    content += delta;
-    if (content.length > maxResponseCharacters) throw new ProviderError('The model response exceeded the allowed size.');
-    onText?.(delta);
+    if (event.type === 'response.output_text.delta') collector.append(event.delta);
   }
   throw new ResponseStreamInterrupted('The response stream ended before completion.');
 }
 
-function contentFor(id: ProviderId, event: ApiEvent, stream: boolean): string {
-  if (id === 'anthropic') {
-    if (!stream) {
-      return Array.isArray(event.content)
-        ? event.content.filter((block) => block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('')
-        : '';
+function checkStopReason(provider: ResolvedProvider, reason: unknown): boolean {
+  if (reason == null) return false;
+  if (provider.id === 'anthropic') {
+    if (reason === 'end_turn' || reason === 'stop_sequence') return true;
+    if (reason === 'max_tokens') throw providerStop(provider.name, 'provider_token_limit');
+    if (reason === 'refusal') throw providerStop(provider.name, 'provider_refused');
+    if (reason === 'pause_turn') throw providerStop(provider.name, 'provider_incomplete');
+    if (reason === 'model_context_window_exceeded') {
+      throw new ProviderError('Claude reached the model context limit. Shorten or split the request.', 422, 'provider_incomplete');
     }
-    return event.type === 'content_block_delta' && typeof event.delta === 'object' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string'
-      ? event.delta.text
-      : '';
+  } else {
+    if (reason === 'stop') return true;
+    if (reason === 'length') throw providerStop(provider.name, 'provider_token_limit');
+    if (reason === 'content_filter') throw providerStop(provider.name, 'provider_filtered');
+    if (reason === 'aborted' && provider.id === 'deepseek') throw providerStop(provider.name, 'provider_cancelled');
   }
-  if (id === 'chatgpt') {
-    return event.type === 'response.output_text.delta' && typeof event.delta === 'string' ? event.delta : '';
+  // Tools and other server actions cannot complete a text-only tutor request.
+  throw providerStop(provider.name, 'provider_error');
+}
+
+function completionChoice(event: ApiEvent, streamed: boolean, provider: ResolvedProvider) {
+  const choice = Array.isArray(event.choices) ? event.choices[0] : undefined;
+  const message = streamed ? choice?.delta : choice?.message;
+  if (typeof message?.refusal === 'string' && message.refusal) throw providerStop(provider.name, 'provider_refused');
+  return { content: message?.content, stop: checkStopReason(provider, choice?.finish_reason) };
+}
+
+function checkProviderEvent(provider: ResolvedProvider, event: ApiEvent) {
+  if (event.error || event.type === 'error') throw providerStop(provider.name, 'provider_error');
+}
+
+async function readStandardStream(response: Response, provider: ResolvedProvider, signal: AbortSignal, onText?: (delta: string) => void): Promise<ResponseData> {
+  const collector = collectText(onText);
+  const anthropic = provider.id === 'anthropic';
+  // These endpoints document or emit a [DONE] marker after their finish reason.
+  // The other compatible endpoints still need an explicit successful finish reason.
+  const requireDone = ['openai', 'deepseek', 'openrouter', 'ollama'].includes(provider.id);
+  let stop = false;
+  let usage: GenerationUsage | undefined;
+  for await (const data of responseEvents(response, signal, !anthropic && !requireDone)) {
+    if (data === doneEvent) {
+      if (!anthropic && stop) return { text: collector.complete(provider.name), usage };
+      break;
+    }
+    const event = parseEvent(data);
+    checkProviderEvent(provider, event);
+    usage = updateUsage(provider.id, usage, event.usage ?? (anthropic ? event.message?.usage : undefined));
+
+    if (anthropic) {
+      if (event.type === 'message_stop') {
+        if (stop) return { text: collector.complete(provider.name), usage };
+        break;
+      }
+      if (event.type === 'message_delta' && typeof event.delta === 'object' && event.delta) {
+        stop = checkStopReason(provider, event.delta.stop_reason) || stop;
+      }
+      if (event.type === 'content_block_delta' && typeof event.delta === 'object' && event.delta?.type === 'text_delta') {
+        if (stop) throw providerStop(provider.name, 'provider_error');
+        collector.append(event.delta.text);
+      }
+    } else {
+      const choice = completionChoice(event, true, provider);
+      if (stop && typeof choice.content === 'string' && choice.content) throw providerStop(provider.name, 'provider_error');
+      // OpenRouter repeats its terminal finish reason on its usage frame.
+      collector.append(choice.content);
+      stop ||= choice.stop;
+    }
   }
-  const choice = event.choices?.[0];
-  const content = stream ? choice?.delta?.content : choice?.message?.content;
-  return typeof content === 'string' ? content : '';
+  if (!anthropic && !requireDone && stop) return { text: collector.complete(provider.name), usage };
+  throw new ResponseStreamInterrupted('The response stream ended before completion.');
+}
+
+async function readResponseBody(response: Response, signal: AbortSignal, limit: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let result = '';
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const chunk = await reader.read().catch(cause => { throw new ResponseStreamInterrupted('The response connection closed.', { cause }); });
+      signal.throwIfAborted();
+      result += decoder.decode(chunk.value, { stream: !chunk.done });
+      if (result.length > limit) throw new ProviderError('The model response exceeded the allowed size.');
+      if (chunk.done) return result;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+async function readStandardResponse(response: Response, provider: ResolvedProvider, signal: AbortSignal, onText?: (delta: string) => void): Promise<ResponseData> {
+  const streaming = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
+  if (streaming) return readStandardStream(response, provider, signal, onText);
+  const event = parseEvent(await readResponseBody(response, signal, maxResponseCharacters));
+  checkProviderEvent(provider, event);
+  const result = provider.id === 'anthropic'
+    ? { stop: checkStopReason(provider, event.stop_reason), content: textBlocks(event.content, 'text') }
+    : completionChoice(event, false, provider);
+  if (!result.stop) throw providerStop(provider.name, 'provider_incomplete');
+  const text = collectText(onText).complete(provider.name, typeof result.content === 'string' ? result.content : '');
+  return { text, usage: updateUsage(provider.id, undefined, event.usage) };
 }
 
 function withTimeout(duration: number, signal?: AbortSignal): AbortSignal {
@@ -456,7 +730,10 @@ async function fetchProvider(provider: ResolvedProvider, path: string, options: 
     }
     const response = await fetch(`${provider.url}${path}`, { ...options, redirect: 'error', headers });
     if (provider.id === 'chatgpt') {
-      if (!response.ok) throw await planHttpFailure(response);
+      if (!response.ok) {
+        const error = await planHttpFailure(response);
+        throw new ProviderError(error.message, error.status, error.status === 429 ? 'usage_limit_exceeded' : 'provider_error');
+      }
     } else checkedResponse(response, provider);
     return response;
   } catch (error) {
@@ -472,75 +749,87 @@ export async function generate(
   messages: ModelMessage[],
   onText?: (delta: string) => void,
   signal?: AbortSignal,
-  responseSchema?: Record<string, unknown>,
-): Promise<string> {
-  const { path, body } = providerRequest(provider, system, messages, responseSchema);
-  const requestSignal = withTimeout(120_000, signal);
-  const request = { method: 'POST', body: JSON.stringify(body), signal: requestSignal };
-  if (provider.id === 'chatgpt') {
-    let outputStarted = false;
-    const forward = (delta: string) => {
-      outputStarted = true;
-      onText?.(delta);
-    };
-    for (let attempt = 0; ; attempt++) {
+  options: GenerationOptions = {},
+): Promise<GenerationResult> {
+  const maxOutputTokens = options.maxOutputTokens ?? defaultOutputTokens(provider.id, provider.capabilities.contextWindowTokens);
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 16 || maxOutputTokens > 100_000) {
+    throw new ProviderError('Choose an output limit between 16 and 100,000 tokens.', 400);
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 240_000) {
+    throw new ProviderError('Choose a timeout between 1 and 240,000 milliseconds.', 400);
+  }
+  const schema = options.responseSchema && serializeProviderSchema(provider, options.responseSchema);
+  const { path, body } = providerRequest(provider, system, messages, maxOutputTokens, schema);
+  // One conservative token per serialized UTF-8 byte, including schema and
+  // messages, plus output and framing. Use actual upstream usage when provided.
+  const serializedBody = JSON.stringify(body);
+  const estimatedTokens = Buffer.byteLength(serializedBody) + maxOutputTokens + 256;
+  const requestSignal = withTimeout(timeoutMs, signal);
+  const request = { method: 'POST', body: serializedBody, signal: requestSignal };
+  let outputStarted = false;
+  const forward = (delta: string) => {
+    outputStarted = true;
+    onText?.(delta);
+  };
+  for (let attempt = 0; ; attempt++) {
+    let release: Awaited<ReturnType<typeof reserveInference>> | undefined;
+    let result: ResponseData | undefined;
+    try {
+      requestSignal.throwIfAborted();
+      release = await reserveInference(provider, estimatedTokens, requestSignal);
       requestSignal.throwIfAborted();
       const response = await fetchProvider(provider, path, request);
-      try {
-        return await readChatGPTStream(response, forward);
-      } catch (error) {
-        requestSignal.throwIfAborted();
-        if (!(error instanceof ResponseStreamInterrupted)) throw error;
-        if (outputStarted || attempt > 0) {
-          const requestId = response.headers.get('x-request-id');
-          console.warn('ChatGPT response stream ended early', /^[\w-]{1,128}$/u.test(requestId ?? '') ? requestId : '');
-          throw new ProviderError('The ChatGPT connection closed before the reply finished. Try sending the request again.');
+      result = await (provider.id === 'chatgpt'
+        ? readChatGPTStream(response, requestSignal, forward)
+        : readStandardResponse(response, provider, requestSignal, forward));
+      requestSignal.throwIfAborted();
+      return {
+        text: unpackSchemaOptionals(provider.id, schema ? options.responseSchema : undefined, result.text),
+        completion: 'completed',
+        usage: result.usage,
+        retryCount: attempt,
+      };
+    } catch (error) {
+      if (requestSignal.aborted) {
+        if (signal?.aborted) throw new ProviderError('Tutor generation was cancelled.', 499, 'provider_cancelled', attempt);
+        throw new ProviderError(`${provider.name} took too long to reply. Try a shorter request.`, 504, 'provider_timeout', attempt);
+      }
+      if (error instanceof ResponseStreamInterrupted) {
+        // Preserve the Plan adapter's existing one-shot recovery before any text
+        // was delivered. Other endpoints surface a failure for an explicit retry.
+        if (provider.id !== 'chatgpt' || outputStarted || attempt > 0) {
+          throw new ProviderError(`The ${provider.name} connection closed before the reply finished. Try sending the request again.`, 502, 'provider_incomplete', attempt);
         }
-        await delay(350, undefined, { signal: requestSignal }).catch(error => { throw requestSignal.reason ?? error; });
+      } else {
+        if (attempt && error instanceof ProviderError) throw new ProviderError(error.message, error.status, error.category, attempt);
+        throw error;
       }
+    } finally {
+      await release?.(result?.usage);
+    }
+    try {
+      await delay(350, undefined, { signal: requestSignal });
+    } catch {
+      if (signal?.aborted) throw new ProviderError('Tutor generation was cancelled.', 499, 'provider_cancelled', attempt);
+      throw new ProviderError(`${provider.name} took too long to reply. Try a shorter request.`, 504, 'provider_timeout', attempt);
     }
   }
-  const response = await fetchProvider(provider, path, request);
-  let content = '';
-  const streaming = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream');
-  if (streaming) {
-    // Preserve support for compatible providers that close after the final data line.
-    for await (const data of responseEvents(response, true)) {
-      if (data === '[DONE]') break;
-      const event = parseEvent(data);
-      if (!event) continue;
-      if (event.error || event.type === 'error' || event.choices?.[0]?.finish_reason === 'error') {
-        throw new ProviderError(`${provider.name} could not finish the response.`);
-      }
-      const delta = contentFor(provider.id, event, true);
-      if (!delta) continue;
-      content += delta;
-      if (content.length > maxResponseCharacters) throw new ProviderError('The model response exceeded the allowed size.');
-      onText?.(delta);
-    }
-  } else {
-    const data = await response.text();
-    if (data.length > maxResponseCharacters) throw new ProviderError('The model response exceeded the allowed size.');
-    const event = parseEvent(data);
-    if (!event || event.error) throw new ProviderError(`${provider.name} could not complete the request.`);
-    content = contentFor(provider.id, event, false);
-    onText?.(content);
-  }
-  if (!content.trim()) throw new ProviderError(`${provider.name} returned no tutor text. Choose a different model or reasoning effort.`);
-  return content;
 }
 
-export async function getProviderModels(id: ProviderId, apiKey?: string, signal?: AbortSignal, accountId?: string): Promise<string[]> {
+export async function getProviderModels(
+  id: ProviderId, apiKey?: string, signal?: AbortSignal, accountId?: string, credentialSource?: ProviderSelection['credentialSource'],
+): Promise<string[]> {
   if (id === 'chatgpt') {
     if (!accountId || apiKey) throw new ProviderError('Connect a ChatGPT plan in Settings to load these models.', 400);
     return (await refreshSiwcModels(accountId)).map(model => model.id);
   }
   const config = configs[id];
-  const provider = resolveProvider({ id, model: config?.models[0] || 'model-discovery', apiKey });
-  const response = await fetchProvider(provider, '/models', { method: 'GET', signal: withTimeout(10_000, signal) });
-  const data = await response.text();
-  if (data.length > 3_000_000) throw new ProviderError('The remote model list exceeded the allowed size.');
-  const event = parseEvent(data);
+  const provider = resolveProvider({ id, model: config?.models[0] || 'model-discovery', apiKey, credentialSource }, accountId);
+  await assertInferenceAllowed(provider);
+  const requestSignal = withTimeout(10_000, signal);
+  const response = await fetchProvider(provider, '/models', { method: 'GET', signal: requestSignal });
+  const event = parseEvent(await readResponseBody(response, requestSignal, 3_000_000));
   if (!Array.isArray(event?.data)) throw new ProviderError('The model service returned an invalid model list.');
   const names = event.data.flatMap((entry) => typeof entry?.id === 'string' && modelPattern.test(entry.id) && !isCloudOllamaModel(id, entry.id) ? [entry.id] : []);
   return [...new Set(names)].sort().slice(0, 500);

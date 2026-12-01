@@ -183,7 +183,8 @@ test('retrying an interrupted turn after refresh keeps the draft, attachment and
   await expect(editor(page)).toHaveValue(prompt);
   await expect(button(page, 'Remove ' + filename)).toBeVisible();
   await button(page, 'Send message').click();
-  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  // The completed message renders after the stream confirms the save.
+  await expect(page.getByRole('article').getByText(fixtureReply, { exact: true })).toBeVisible();
   expect(currentSession(page)).toBe(id);
   expect(requests).toHaveLength(2);
   expect(requests[0].requestId).toMatch(/^[0-9a-f-]{36}$/u);
@@ -325,4 +326,19 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   expect(requests.map(payload => payload.provider.reasoningEffort)).toEqual(['xhigh', undefined]);
   // Sending also refreshes the workspace. Drain intercepted requests before the page closes.
   await page.unrouteAll({ behavior: 'wait' });
+});
+
+test('an oversized model context keeps the complete learner draft across reload', async ({ page }) => {
+  await openStudy(page);
+  const value = 'ക'.repeat(13_000) + ' END_MARKER';
+  const rejected = page.waitForResponse(response => isTurn.test(response.url()) && response.request().method() === 'POST');
+  await submit(page, value);
+  const response = await rejected;
+  expect(response.status()).toBe(422);
+  expect(await response.json()).toMatchObject({ code: 'context_too_large', details: { contextWindowTokens: 8192 } });
+  await expect(page.getByText(/estimated input budget.*Shorten or split your message/u)).toBeVisible();
+  await expect(editor(page)).toHaveValue(value);
+  expect((await sessionDetail(page)).messages).toHaveLength(0);
+  await page.reload();
+  await expect(editor(page)).toHaveValue(value);
 });

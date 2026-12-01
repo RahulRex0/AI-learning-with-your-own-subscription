@@ -36,8 +36,8 @@ export async function migrate() {
 
 export const projectFields = 'id,title,color,created_at AS "createdAt"';
 export const sessionFields = 'id,title,mode,project_id AS "projectId",parent_session_id AS "parentSessionId",archived,temporary,branch_snapshot AS "branchSnapshot",updated_at AS "updatedAt"';
-export const messageFields = 'id,role,content,activity,provider,model,created_at AS "createdAt"';
-export const artifactFields = 'id,session_id AS "sessionId",message_id AS "messageId",component,state,updated_at AS "updatedAt"';
+export const messageFields = 'id,role,content,activity,provider,model,prompt_version AS "promptVersion",interaction_intent AS "interactionIntent",created_at AS "createdAt"';
+export const artifactFields = 'id,session_id AS "sessionId",message_id AS "messageId",component,state,state_version AS "stateVersion",updated_at AS "updatedAt"';
 function resourceFields(table: 'materials' | 'notes', details: string) {
   return `id,session_id AS "sessionId",
     CASE WHEN session_id IS NULL THEN project_id ELSE (

@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import test from 'node:test';
 import pg from 'pg';
 import { reviewSchedule } from '../server/learning.js';
+import { learnerMessageLimit } from '../shared/protocol.js';
 
 test('review intervals grow on recall and shrink for relearning', () => {
   const week = reviewSchedule('good', { interval_days: 1, ease: 2.5, repetitions: 1 }, 0);
@@ -69,6 +70,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
   const upstreamRequests: { url: string; body: string }[] = [];
   const heldRequests = new Map<string, () => void>();
   let fixtureFailures = 0;
+  let incompleteAttempts = 0;
   const configuredQuestions = [
     { concept: 'Average acceleration', question: 'Which measure compares change in velocity to elapsed time?' },
     { concept: 'Constant velocity', question: 'What happens to acceleration at a constant velocity?' },
@@ -90,9 +92,9 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     let body = '';
     for await (const part of request) body += part;
     upstreamRequests.push({ url: request.url ?? '', body });
-    const continuing = body.includes('Generate the next multiple-choice quiz question');
     const { messages } = JSON.parse(body);
-    const { learnerRequest, quizSubmission, studyExcerpts } = JSON.parse(messages.at(-1).content);
+    const { learnerRequest, operation, quizTopic, quizSubmission, studyExcerpts } = JSON.parse(messages.at(-1).content);
+    const continuing = typeof quizTopic === 'string';
     if (learnerRequest.startsWith('Hold this fixture:')) {
       await new Promise<void>(resolve => { heldRequests.set(learnerRequest, resolve); });
       if (response.destroyed) return;
@@ -101,16 +103,37 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       response.writeHead(503).end();
       return;
     }
-    const configured = messages[0].content.includes('The learner selected intermediate difficulty');
-    const configuredWritten = messages[0].content.includes('The learner selected beginner difficulty');
+    function delta(text: string) {
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
+    }
+    function stop() {
+      response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+      response.end('data: [DONE]\n\n');
+    }
+    const malformed = learnerRequest === 'Explain the malformed reply fixture.';
+    if (malformed || learnerRequest === 'Explain the interrupted reply fixture.' && incompleteAttempts++ === 0) {
+      response.setHeader('content-type', 'text/event-stream');
+      delta('{"text":"Preview from an unfinished answer.","activity":"learning","components":[');
+      if (malformed) stop();
+      else response.end();
+      return;
+    }
+    if (quizSubmission?.answer === 'Return invalid fixture feedback.') {
+      response.setHeader('content-type', 'text/event-stream');
+      delta(JSON.stringify({ text: 'This is an invalid grade.', activity: 'assessing', components: [], assessment: { score: 100 } }));
+      stop();
+      return;
+    }
+    const configured = messages[0].content.includes('Use the selected intermediate difficulty.');
+    const configuredWritten = messages[0].content.includes('Use the selected beginner difficulty.');
     const written = learnerRequest.startsWith('Create one open-ended quiz question');
-    const nextWritten = learnerRequest.startsWith('Generate the next open-ended quiz question');
-    const grading = learnerRequest === 'Check my written answer to the supplied quiz question.';
+    const nextWritten = continuing && operation.includes('Ask for a short written answer.');
+    const grading = Boolean(quizSubmission);
     const reply = JSON.stringify(grading ? {
       text: 'Correct. Acceleration is the change in velocity over time.',
       activity: 'assessing',
       components: [],
-      assessment: { concept: 'Unexpected model label', score: quizSubmission.answer === 'Speed changes.' ? 55 : 95, misconception: 'No misconception.' },
+      assessment: { outcome: quizSubmission.answer === 'Speed changes.' ? 'partial' : 'correct', misconception: 'Check the rate of change.' },
     } : configured ? {
       text: 'Answer key that should stay private.',
       activity: 'assessing',
@@ -121,8 +144,8 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       text: 'Try the configured fill-in.',
       activity: 'assessing',
       components: [{ type: 'quiz', title: 'Configured acceleration quiz', concept: 'Time',
-        beforeBlank: learnerRequest.startsWith('Ask the next') ? 'The SI unit m/s² measures' : 'Velocity changes over',
-        missingWords: learnerRequest.startsWith('Ask the next') ? 'acceleration' : 'time', options: [] }],
+        beforeBlank: continuing ? 'The SI unit m/s² measures' : 'Velocity changes over',
+        missingWords: continuing ? 'acceleration' : 'time', options: [] }],
     } : written || nextWritten ? {
       text: 'Try the written question.',
       activity: 'assessing',
@@ -130,6 +153,14 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
         type: 'quiz', title: 'Motion check', concept: 'Acceleration',
         question: nextWritten ? 'What changes when a bicycle speeds up?' : 'What is the rate of change of velocity?',
         options: [], explanation: 'Acceleration is the change in velocity over time.',
+      }],
+    } : learnerRequest === 'Create a multiple-choice quiz on motion.' ? {
+      text: 'Try the signed-number question.',
+      activity: 'assessing',
+      components: [{
+        type: 'quiz', title: 'Directed differences', concept: 'Signed numbers',
+        question: 'An object moves from position −2 to −4. What is its displacement?',
+        options: ['2', '-2', '0'], correctIndex: 1, explanation: 'Subtract the initial position from the final position.',
       }],
     } : {
       text: 'Consider how the velocity changes over time.',
@@ -146,10 +177,8 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     });
     if (configured) assert.match(studyExcerpts[0]?.excerpt ?? '', /Acceleration/);
     response.setHeader('content-type', 'text/event-stream');
-    for (const text of [reply.slice(0, 51), reply.slice(51)]) {
-      response.write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
-    }
-    response.end('data: [DONE]\n\n');
+    for (const text of [reply.slice(0, 51), reply.slice(51)]) delta(text);
+    stop();
   });
 
   const unused = await serve((_request, response) => response.end());
@@ -162,12 +191,18 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       DATABASE_URL: database.toString(),
       PORT: String(unused.port),
       HOST: '127.0.0.1',
+      WEB_HOST: '127.0.0.1',
       WEB_PORT: '5173',
+      TRUST_PROXY_HOPS: '0',
       SECURE_COOKIES: 'false',
+      STUDY_TRUSTED_LOCAL_INFERENCE: 'true',
+      STUDY_CONTEXT_WINDOW_TOKENS: '16384',
       OLLAMA_BASE_URL: 'http://127.0.0.1:' + upstream.port,
       OLLAMA_MODEL: 'test-model',
+      OLLAMA_API_KEY: '',
       OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:' + upstream.port + '/v1',
       OPENAI_COMPATIBLE_MODEL: 'test-model',
+      OPENAI_COMPATIBLE_API_KEY: '',
       STUDY_SEARCH_PROVIDER: 'searxng',
       SEARXNG_URL: 'http://127.0.0.1:' + upstream.port,
     },
@@ -313,8 +348,9 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.deepEqual(discovered.models, ['test-model']);
 
     const provider = { id: 'ollama', model: 'test-model' };
+    const compatible = { ...provider, id: 'compatible', credentialSource: 'instance' };
     await learner.json('/sessions/' + workspaceSession.id + '/messages', 403, 'POST', {
-      provider: { ...provider, id: 'compatible' }, content: 'Cloud consent test.',
+      provider: compatible, content: 'Cloud consent test.',
     });
     const reply = await learner.request('/sessions/' + workspaceSession.id + '/messages', 'POST', {
       content: 'Explain acceleration using this source.', provider, mode: 'personal', sourceMode: 'materials',
@@ -351,21 +387,23 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal(right.artifact.state.correctIndex, 1);
     const rating = await learner.json('/artifacts/' + deck.id + '/review', 200, 'POST', { cardIndex: 0, rating: 'good' });
     assert.equal(rating.interval, 1);
-    await learner.json('/artifacts/' + roadmap.id, 200, 'PATCH', { state: { completed: [0], schedule: { unauthorized: true } } });
+    await learner.json('/artifacts/' + roadmap.id, 200, 'PATCH', {
+      state: { completed: [0], schedule: { unauthorized: true } }, stateVersion: roadmap.stateVersion,
+    });
     const persisted = await learner.json('/sessions/' + workspaceSession.id);
     assert.equal(persisted.messages.length, 2);
     assert.deepEqual(persisted.artifacts.find((item: { id: string }) => item.id === roadmap.id).state, { completed: [0] });
     const learned = await learner.json('/workspace');
-    assert.equal(learned.knowledge[0].evidenceCount, 3);
+    assert.equal(learned.knowledge[0].evidenceCount, 2);
     assert.equal(learned.knowledge[0].concept, 'Acceleration');
     assert.equal(learned.reviews.length, 1);
     const proof = await learner.json('/knowledge/' + learned.knowledge[0].id + '/evidence');
-    assert.equal(proof.evidence.length, 3);
+    assert.equal(proof.evidence.length, 2);
     const linked = await learner.json('/sessions', 201, 'POST', { mode: 'quiz', parentSessionId: workspaceSession.id });
     assert.equal(linked.projectId, project.id);
 
     const studyAgain = await learner.request('/sessions/' + linked.id + '/messages', 'POST', {
-      content: 'Review acceleration using web research.', provider: { ...provider, id: 'compatible' }, consent: true, search: true,
+      content: 'Explain acceleration using web research.', provider: compatible, consent: true, search: true,
     });
     const second = (await studyAgain.text()).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).at(-1);
     assert.equal(second.type, 'done', JSON.stringify(second) + '\n' + logs);
@@ -394,7 +432,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const device = client();
     await device.json('/auth/login', 200, 'POST', { email: 'learner@example.test', password: 'long fixture password' });
     assert.equal((await device.json('/sessions/' + workspaceSession.id)).messages.length, 4);
-    assert.equal((await device.json('/export')).evidence.length, 3);
+    assert.equal((await device.json('/export')).evidence.length, 2);
 
     const writtenSession = await learner.json('/sessions', 201, 'POST', { mode: 'quiz', projectId: project.id });
     const writtenPath = '/sessions/' + writtenSession.id + '/messages';
@@ -412,6 +450,15 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     await learner.json('/sessions/' + workspaceSession.id + '/messages', 422, 'POST', {
       provider, answerQuizId: quiz.id, content: 'Acceleration.',
     });
+    const beforeMalformedGrade = await learner.json('/sessions/' + writtenSession.id);
+    const evidenceBeforeGrade = (await learner.json('/export')).evidence;
+    const invalidGrade = await lastStudyEvent(writtenPath, { provider, answerQuizId: writtenQuiz.id, content: 'Return invalid fixture feedback.' });
+    assert.equal(invalidGrade.type, 'error');
+    assert.equal(invalidGrade.code, 'response_schema_invalid');
+    const afterMalformedGrade = await learner.json('/sessions/' + writtenSession.id);
+    assert.deepEqual(afterMalformedGrade.messages, beforeMalformedGrade.messages);
+    assert.deepEqual(afterMalformedGrade.artifacts, beforeMalformedGrade.artifacts);
+    assert.deepEqual((await learner.json('/export')).evidence, evidenceBeforeGrade);
     const graded = await lastStudyEvent(writtenPath, { provider, answerQuizId: writtenQuiz.id, content: 'Acceleration.' });
     assert.equal(graded.type, 'done', JSON.stringify(graded));
     assert.equal(graded.answeredQuiz.id, writtenQuiz.id);
@@ -465,11 +512,14 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal(third.type, 'done', JSON.stringify(third));
     const thirdQuiz = third.artifacts[0];
     await learner.json('/artifacts/' + thirdQuiz.id + '/quiz-summary', 409);
-    await learner.json('/artifacts/' + thirdQuiz.id + '/quiz', 200, 'POST', { action: 'reveal' });
+    const beforeReveal = (await learner.json('/export')).evidence.length;
+    const revealed = await learner.json('/artifacts/' + thirdQuiz.id + '/quiz', 200, 'POST', { action: 'reveal' });
+    assert.equal(revealed.artifact.state.quizOutcome, 'revealed');
+    assert.equal((await learner.json('/export')).evidence.length, beforeReveal);
     await learner.json(configuredPath, 409, 'POST', { provider, continueQuizId: thirdQuiz.id, content: 'Next question' });
     await outsider.json('/artifacts/' + thirdQuiz.id + '/quiz-summary', 404);
     assert.deepEqual(await learner.json('/artifacts/' + thirdQuiz.id + '/quiz-summary'), {
-      total: 3, independent: 1, supported: 1, partial: 0, incorrect: 0, revealed: 1,
+      total: 3, independent: 1, supported: 1, partial: 0, incorrect: 0, revealed: 1, skipped: 0,
       strengths: ['Average acceleration'], review: ['Constant velocity', 'Braking'],
       nextStep: 'Review Constant velocity, then try a fresh question without hints.',
     });
@@ -496,6 +546,11 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal(nextFill.type, 'done', JSON.stringify(nextFill));
     assert.equal(nextFill.artifacts[0].state.quizRun.number, 2);
     await learner.json('/artifacts/' + nextFill.artifacts[0].id + '/quiz-summary', 409);
+    const beforeSkip = (await learner.json('/export')).evidence.length;
+    const skip = await learner.json('/artifacts/' + nextFill.artifacts[0].id + '/quiz', 200, 'POST', { action: 'skip' });
+    assert.equal(skip.artifact.state.quizOutcome, 'skipped');
+    assert.equal(skip.artifact.state.feedback, 'Question skipped.');
+    assert.equal((await learner.json('/export')).evidence.length, beforeSkip);
 
     const branchPath = '/sessions/' + writtenSession.id + '/branches';
     await outsider.json(branchPath, 404, 'POST', { messageId: graded.userMessage.id, operation: 'edit' });
@@ -516,16 +571,19 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const temporaryTurn = await lastStudyEvent('/sessions/' + temporary.id + '/messages', {
       provider, content: 'Create a multiple-choice quiz on motion.',
     });
+    assert.equal(temporaryTurn.type, 'done', JSON.stringify(temporaryTurn));
     const temporaryQuiz = temporaryTurn.artifacts.find((item: { component: { type: string } }) => item.component.type === 'quiz');
     assert.equal(temporaryTurn.session.temporary, true);
-    await learner.json('/artifacts/' + temporaryQuiz.id + '/quiz', 200, 'POST', { action: 'answer', answer: 1 });
+    assert.deepEqual(temporaryQuiz.component.options, ['2', '-2', '0']);
+    const temporaryAnswer = await learner.json('/artifacts/' + temporaryQuiz.id + '/quiz', 200, 'POST', { action: 'answer', answer: 1 });
+    assert.equal(temporaryAnswer.artifact.state.correct, true);
     assert.equal((await learner.json('/export')).evidence.length, beforeTemporary);
 
     const retryLearner = client();
     await retryLearner.json('/workspace');
     const clientSessionId = randomUUID();
-    const createdSessions = await Promise.all(Array.from({ length: 2 }, () => retryLearner.request('/sessions', 'POST', { clientSessionId })));
-    assert.deepEqual(createdSessions.map(response => response.status).sort(), [200, 201]);
+    const createdSessions = await Promise.all(Array.from({ length: 6 }, () => retryLearner.request('/sessions', 'POST', { clientSessionId })));
+    assert.deepEqual(createdSessions.map(response => response.status).sort(), [200, 200, 200, 200, 200, 201]);
     for (const response of createdSessions) assert.equal((await response.json()).id, clientSessionId);
     await outsider.json('/sessions', 409, 'POST', { clientSessionId });
 
@@ -549,8 +607,9 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       assert.fail('Timed out waiting for the retry fixture.\n' + logs);
     }
     async function terminal(response: Response) {
-      assert.equal(response.status, 200);
-      return JSON.parse((await response.text()).trim().split('\n').at(-1)!);
+      const body = await response.text();
+      assert.equal(response.status, 200, body + '\n' + logs);
+      return JSON.parse(body.trim().split('\n').at(-1)!);
     }
 
     const recover = { requestId: randomUUID(), provider, content: 'Hold this fixture: transport drop.', materialIds: [attachment.clientMaterialId] };
@@ -599,6 +658,52 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal((await retryLearner.request(statusPath(stopBeforeSend.requestId), 'DELETE')).status, 204);
     await retryLearner.json(messagePath, 409, 'POST', stopBeforeSend);
     assert.equal(upstreamRequests.length, upstreamBeforeStop);
+
+    const marker = 'END_OF_LEARNER_REQUEST_速度';
+    const longPrompt = 'Explain the question at the end. ' + 'a'.repeat(7_300) + ' What does acceleration measure? ' + marker;
+    const longReply = await terminal(await retryLearner.request(messagePath, 'POST', { provider, content: longPrompt }));
+    assert.equal(longReply.type, 'done', JSON.stringify(longReply));
+    const longEnvelope = JSON.parse(JSON.parse(upstreamRequests.at(-1)!.body).messages.at(-1).content);
+    assert.equal(longEnvelope.learnerRequest, longPrompt);
+    assert.ok(longEnvelope.learnerRequest.endsWith(marker));
+    assert.equal(longReply.userMessage.content, longPrompt);
+
+    const beforeValidation = upstreamRequests.length;
+    const tooManyCharacters = await retryLearner.json(messagePath, 422, 'POST', { provider, content: 'x'.repeat(learnerMessageLimit + 1) });
+    assert.equal(tooManyCharacters.code, 'context_too_large');
+    assert.equal(tooManyCharacters.details.maxCharacters, learnerMessageLimit);
+    const tooManyTokens = await retryLearner.json(messagePath, 422, 'POST', { provider, content: '界'.repeat(6_000) });
+    assert.equal(tooManyTokens.code, 'context_too_large');
+    assert.equal(tooManyTokens.details.contextWindowTokens, 16_384);
+    assert.ok(tooManyTokens.details.outputTokens > 0);
+    assert.equal(upstreamRequests.length, beforeValidation);
+
+    const beforeInvalidReplies = await retryLearner.json(sessionPath);
+    const beforeInvalidEvidence = (await retryLearner.json('/export')).evidence;
+    const incomplete = { requestId: randomUUID(), provider, content: 'Explain the interrupted reply fixture.' };
+    const malformed = { requestId: randomUUID(), provider, content: 'Explain the malformed reply fixture.' };
+    for (const [fixture, code] of [[incomplete, 'provider_incomplete'], [malformed, 'response_schema_invalid']] as const) {
+      const response = await retryLearner.request(messagePath, 'POST', fixture);
+      assert.equal(response.status, 200);
+      const result = (await response.text()).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      assert.ok(result.some(event => event.type === 'delta' && event.text.includes('Preview from an unfinished answer.')));
+      assert.deepEqual(result.filter(event => event.type !== 'delta').map(event => ({ type: event.type, code: event.code })), [{ type: 'error', code }]);
+      assert.deepEqual(await retryLearner.json(statusPath(fixture.requestId)), { status: 'interrupted' });
+    }
+    const afterInvalidReplies = await retryLearner.json(sessionPath);
+    assert.deepEqual(afterInvalidReplies.messages, beforeInvalidReplies.messages);
+    assert.deepEqual(afterInvalidReplies.artifacts, beforeInvalidReplies.artifacts);
+    assert.deepEqual((await retryLearner.json('/export')).evidence, beforeInvalidEvidence);
+
+    const beforeIncompleteRetry = upstreamRequests.length;
+    const retried = await terminal(await retryLearner.request(messagePath, 'POST', incomplete));
+    assert.equal(retried.type, 'done', JSON.stringify(retried));
+    assert.deepEqual(await terminal(await retryLearner.request(messagePath, 'POST', incomplete)), retried);
+    const afterRetry = await retryLearner.json(sessionPath);
+    assert.equal(afterRetry.messages.length, beforeInvalidReplies.messages.length + 2);
+    assert.equal(afterRetry.artifacts.length, beforeInvalidReplies.artifacts.length + retried.artifacts.length);
+    assert.equal(upstreamRequests.length, beforeIncompleteRetry + 1);
+    assert.deepEqual((await retryLearner.json('/export')).evidence, beforeInvalidEvidence);
 
     assert.equal((await device.request('/account', 'DELETE')).status, 204);
     assert.equal((await learner.request('/sessions/' + workspaceSession.id)).status, 401);

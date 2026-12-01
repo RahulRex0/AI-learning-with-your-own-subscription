@@ -15,6 +15,20 @@ CREATE TABLE IF NOT EXISTS login_sessions (
 );
 CREATE INDEX IF NOT EXISTS login_sessions_expiry ON login_sessions(expires_at);
 
+CREATE TABLE IF NOT EXISTS shared_inference_grants (
+  user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS shared_inference_usage (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  usage_day date NOT NULL,
+  tokens bigint NOT NULL CHECK (tokens >= 0),
+  expires_at timestamptz NOT NULL,
+  released_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS shared_inference_usage_day ON shared_inference_usage(usage_day);
+
 CREATE TABLE IF NOT EXISTS projects (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -55,6 +69,8 @@ CREATE TABLE IF NOT EXISTS messages (
   UNIQUE (id, session_id, user_id),
   FOREIGN KEY (session_id, user_id) REFERENCES study_sessions(id, user_id) ON DELETE CASCADE
 );
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS prompt_version text;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS interaction_intent text;
 CREATE INDEX IF NOT EXISTS messages_session_time ON messages(session_id, created_at);
 
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -70,6 +86,20 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS artifacts_user_updated ON artifacts(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS artifacts_session ON artifacts(session_id);
+ALTER TABLE artifacts ADD COLUMN IF NOT EXISTS state_version integer NOT NULL DEFAULT 0;
+
+-- Cover every write path, including review, grading, and quiz continuation.
+CREATE OR REPLACE FUNCTION bump_artifact_state_version() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.state_version := OLD.state_version + 1;
+  RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS artifact_state_version ON artifacts;
+CREATE TRIGGER artifact_state_version
+  BEFORE UPDATE OF state, component ON artifacts
+  FOR EACH ROW EXECUTE FUNCTION bump_artifact_state_version();
 
 CREATE TABLE IF NOT EXISTS materials (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

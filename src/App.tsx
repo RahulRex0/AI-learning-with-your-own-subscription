@@ -9,12 +9,13 @@ import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
-import type { Mode, ProviderSelection } from '../shared/protocol'
+import { learnerMessageLimit, type Mode, type ProviderSelection } from '../shared/protocol'
 import { artifactRevision, type ArtifactEdit } from '../shared/artifact-edit'
 import { flashcardOffer } from '../shared/flashcards'
 import { defaultQuizOptions, type QuizOptions, type QuizSummary } from '../shared/quiz'
 import { isStudyFile, studyFileFormat, studyFileTypes } from '../shared/uploads'
 import { api, encodeFile, HttpResponseError, stopTurn, streamMessage, TurnResponseError, turnStatus, type Artifact, type Knowledge, type Material, type Message, type Note, type Project, type Review, type SentMessage, type Session, type SessionDetail, type Settings, type Workspace } from './api'
+import { artifactStatePatch, ArtifactStateQueue, saveArtifactState, type ArtifactStateMutation } from './artifact-state'
 import { Composer } from './Composer'
 import { Dialog } from './Dialog'
 import { ArtifactCard, LearningWorkspace, type WorkspaceAction, type WorkspaceArtifact } from './LearningWorkspace'
@@ -50,7 +51,7 @@ function BrandMark({ size = 18 }: { size?: number }) {
 function configuredSelection(data: Workspace): ProviderSelection | undefined {
   if (data.settings.provider) return data.settings.provider
   const available = data.providers.find(provider => provider.enabled && provider.funding === 'local') ?? data.providers.find(provider => provider.enabled)
-  return available ? { id: available.id, model: available.defaultModel } : undefined
+  return available ? { id: available.id, model: available.defaultModel, ...(available.acceptsUserKey && { credentialSource: 'instance' }) } : undefined
 }
 
 function publicProvider(selection?: ProviderSelection) {
@@ -103,7 +104,12 @@ export function App() {
   const [search, setSearch] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [selection, setSelection] = useState<ProviderSelection>()
-  const [artifact, setArtifact] = useState<WorkspaceArtifact>()
+  const [selectedArtifact, setArtifact] = useState<WorkspaceArtifact & { cardIndex?: number }>()
+  const [, setArtifactChanges] = useState(0)
+  const [artifactQueue] = useState(() => new ArtifactStateQueue(saveArtifactState, confirmed => {
+    if (confirmed) storeArtifact(confirmed)
+    setArtifactChanges(changes => changes + 1)
+  }))
   const [pane, setPane] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [sidebar, setSidebar] = useState(true)
@@ -136,12 +142,20 @@ export function App() {
   const atEnd = useRef<HTMLDivElement>(null)
   const resizeStart = useRef<{ x: number; width: number }>(null)
 
+  const savedArtifact = selectedArtifact && artifactQueue.displayed(selectedArtifact.id)
+  let artifact: WorkspaceArtifact | undefined = savedArtifact ? toArtifact(savedArtifact) : selectedArtifact
+  if (artifact && selectedArtifact?.cardIndex !== undefined &&
+    artifactRevision(artifact.state) === artifactRevision(selectedArtifact.state)) {
+    artifact = { ...artifact, state: { ...artifact.state, index: selectedArtifact.cardIndex } }
+  }
+  const artifactIssue = artifact && artifactQueue.issue(artifact.id)
   const scopedProjectId = view === 'project' ? viewProjectId
     : view === 'study' ? (session ? session.session.projectId ?? undefined : projectId) : undefined
   const project = data?.projects.find(item => item.id === scopedProjectId)
   const provider = data?.providers.find(item => item.id === selection?.id)
   const concept = data?.knowledge.find(item => item.id === selectedConcept?.id) ?? selectedConcept
-  const providerReady = Boolean(provider && (provider.enabled || (provider.acceptsUserKey && selection?.apiKey)))
+  const providerReady = Boolean(provider && (provider.acceptsUserKey && selection?.credentialSource !== 'instance'
+    ? selection?.apiKey : provider.enabled))
   const planModelCapabilities = providerReady && provider?.id === 'chatgpt' && selection
     ? provider.modelCapabilities?.[selection.model] ?? (selection.model === provider.defaultModel ? provider.capabilities : undefined)
     : undefined
@@ -169,15 +183,16 @@ export function App() {
       try {
         const next = await api<Workspace>('/workspace?archived=true')
         if (!active) return
-        setData(next)
+        setData(rememberArtifacts(next))
         setMode(next.settings.defaultMode)
         setSelection(configuredSelection(next))
         const urlId = new URLSearchParams(window.location.search).get('session')
         const newDraft = readDraft(next.user.id)
         const id = urlId ?? newDraft?.clientSessionId
         if (id && next.sessions.some(item => item.id === id)) {
-          const detail = await api<SessionDetail>(`/sessions/${id}`)
+          const response = await api<SessionDetail>(`/sessions/${id}`)
           if (!active) return
+          const detail = rememberArtifacts(response)
           setSession(detail)
           setMode(detail.session.mode)
           setProjectId(detail.session.projectId ?? undefined)
@@ -226,9 +241,13 @@ export function App() {
   }, [])
 
   async function refresh() {
-    const next = await api<Workspace>('/workspace?archived=true')
+    const next = rememberArtifacts(await api<Workspace>('/workspace?archived=true'))
     setData(next)
     return next
+  }
+
+  function rememberArtifacts<T extends { artifacts: Artifact[] }>(detail: T): T {
+    return { ...detail, artifacts: detail.artifacts.map(item => artifactQueue.observe(item)) }
   }
 
   function resetComposer() {
@@ -259,7 +278,10 @@ export function App() {
     setMode(draft.mode)
     if (draft.provider) {
       const restored = draft.provider
-      setSelection(previous => ({ ...restored, apiKey: previous?.id === restored.id ? previous.apiKey : undefined }))
+      setSelection(previous => ({
+        ...restored,
+        apiKey: restored.credentialSource !== 'instance' && previous?.id === restored.id ? previous.apiKey : undefined,
+      }))
     }
     if (!sessionId) {
       setProjectId(draft.projectId)
@@ -293,12 +315,14 @@ export function App() {
           : 'The previous reply could not be confirmed. Retry the same request to recover it.')
       return
     }
-    const latest = await api<SessionDetail>(`/sessions/${sessionId}`).catch(() => undefined)
+    const response = await api<SessionDetail>(`/sessions/${sessionId}`).catch(() => undefined)
     if (!isCurrent()) return
+    const latest = response && rememberArtifacts(response)
     for (const { turn } of completed) {
       forgetTurn(accountId, sessionId, turn.id)
       if (turn.draftRevision && clearDraft(accountId, sessionId, turn.draftRevision)) resetComposer()
     }
+    for (const item of completed) item.result = rememberTurnArtifacts(item.result)
     if (latest) setSession(latest)
     else setSession(previous => previous?.session.id === sessionId ? completed.reduce((detail, { result }) => mergeTurn(detail, result), previous) : previous)
     const last = completed.at(-1)?.result
@@ -335,8 +359,9 @@ export function App() {
     if (sending.current) return false
     const request = ++loadingSession.current
     try {
-      const detail = await api<SessionDetail>(`/sessions/${id}`)
+      const response = await api<SessionDetail>(`/sessions/${id}`)
       if (request !== loadingSession.current || sending.current) return false
+      const detail = rememberArtifacts(response)
       setSession(detail)
       setMode(detail.session.mode)
       setProjectId(detail.session.projectId ?? undefined)
@@ -419,7 +444,8 @@ export function App() {
 
   async function send(customContent?: string, activity?: { detail: SessionDetail; action: SessionActivity; consent: boolean }) {
     if (sending.current || !data || loading) return
-    const content = ((typeof customContent === 'string' ? customContent : value).trim()) || (files.length || linked.length ? 'Help me study from the attached materials.' : '')
+    const entered = typeof customContent === 'string' ? customContent : value
+    const content = entered.trim() ? entered : files.length || linked.length ? 'Help me study from the attached materials.' : ''
     if (!content) return
     if (!activity && files.length + linked.length > 10) {
       setIssue('Choose up to ten study materials for this message.')
@@ -510,6 +536,11 @@ export function App() {
       try {
         result = await streamMessage(activeId, { ...payload, requestId }, text => setDelta(previous => previous + text), controller.signal)
       } catch (error) {
+        if (error instanceof HttpResponseError && error.code === 'context_too_large') {
+          forgetTurn(accountId, activeId, requestId)
+          volatileTurns.current.delete(volatileKey)
+          throw error
+        }
         let stopped = await run.stopping
         let status = await checkTurn(activeId, requestId)
         if (run.stopping && stopped === undefined) {
@@ -535,10 +566,9 @@ export function App() {
       }
       forgetTurn(accountId, activeId, requestId)
       volatileTurns.current.delete(volatileKey)
+      result = rememberTurnArtifacts(result)
       const currentDetail = active
       setSession(previous => mergeTurn(previous?.session.id === activeId ? previous : currentDetail, result))
-      if (result.answeredQuiz) replaceArtifact(result.answeredQuiz)
-      if (result.continuedQuiz) replaceArtifact(result.continuedQuiz)
       const next = result.answeredQuiz ? undefined : activity
         ? result.artifacts.find(item => item.component.type === (activity.action.type === 'quiz-next' ? 'quiz' : 'flashcards'))
         : result.artifacts[0]
@@ -562,7 +592,7 @@ export function App() {
       if (active) {
         const reloaded = await api<SessionDetail>(`/sessions/${active.session.id}`).catch(() => undefined)
         if (reloaded) {
-          setSession(reloaded)
+          setSession(rememberArtifacts(reloaded))
           if (!activity) {
             const id = reloaded.session.id
             const saved = readDraft(accountId, id)
@@ -590,35 +620,49 @@ export function App() {
     }
   }
 
-  function replaceArtifact(next: Artifact) {
-    setArtifact(previous => previous?.id === next.id ? toArtifact(next) : previous)
-    setSession(previous => previous ? { ...previous, artifacts: previous.artifacts.map(item => item.id === next.id ? next : item) } : previous)
-    setData(previous => previous ? { ...previous, artifacts: previous.artifacts.map(item => item.id === next.id ? next : item) } : previous)
+  function storeArtifact(next: Artifact) {
+    const update = (item: Artifact) => item.id === next.id && item.stateVersion < next.stateVersion ? next : item
+    setSession(previous => previous ? { ...previous, artifacts: previous.artifacts.map(update) } : previous)
+    setData(previous => previous ? { ...previous, artifacts: previous.artifacts.map(update) } : previous)
   }
 
-  function patchArtifact(patch: Record<string, unknown>) {
+  function replaceArtifact(next: Artifact) {
+    const confirmed = artifactQueue.observe(next)
+    storeArtifact(confirmed)
+    setArtifactChanges(changes => changes + 1)
+    return confirmed
+  }
+
+  function rememberTurnArtifacts(result: SentMessage): SentMessage {
+    return {
+      ...rememberArtifacts(result),
+      answeredQuiz: result.answeredQuiz && replaceArtifact(result.answeredQuiz),
+      continuedQuiz: result.continuedQuiz && replaceArtifact(result.continuedQuiz),
+    }
+  }
+
+  function patchArtifact(mutation: ArtifactStateMutation) {
     if (!artifact) return
-    setArtifact(previous => previous?.id === artifact.id ? { ...previous, state: { ...previous.state, ...patch } } : previous)
-    if (artifact.id === physicsExample.id || artifact.data.type === 'material' || artifact.data.type === 'note') return
-    const revision = artifact.data.type === 'flashcards' || artifact.data.type === 'roadmap' ? artifactRevision(artifact.state) : undefined
-    void api<Artifact>(`/artifacts/${artifact.id}`, 'PATCH', { state: patch, revision }).then(next => {
-      // The visible state is optimistic so range sliders do not jump while a save is in flight.
-      setSession(previous => previous ? { ...previous, artifacts: previous.artifacts.map(item => item.id === next.id ? { ...item, state: { ...item.state, ...patch } } : item) } : previous)
-      setData(previous => previous ? { ...previous, artifacts: previous.artifacts.map(item => item.id === next.id ? { ...item, state: { ...item.state, ...patch } } : item) } : previous)
-    }).catch(error => setIssue(error.message))
+    if (!savedArtifact) {
+      setArtifact(previous => previous?.id === artifact.id ? { ...previous, state: {
+        ...previous.state, ...artifactStatePatch(previous.state ?? {}, mutation),
+      } } : previous)
+      return
+    }
+    setArtifact(previous => previous?.id === artifact.id && previous.cardIndex !== undefined ? { ...previous, cardIndex: undefined } : previous)
+    artifactQueue.enqueue(artifact.id, artifactRevision(artifact.state), mutation)
   }
 
   async function editArtifact(edit: ArtifactEdit) {
     if (!artifact) return
+    await artifactQueue.finish(artifact.id)
     const updated = await api<Artifact>(`/artifacts/${artifact.id}/content`, 'PATCH', edit)
     replaceArtifact(updated)
     void refresh().catch(() => undefined)
   }
 
   function openArtifact(item: Artifact, cardIndex?: number) {
-    const selected = toArtifact(item)
-    if (cardIndex !== undefined) selected.state = { ...selected.state, index: cardIndex }
-    setArtifact(selected)
+    setArtifact({ ...toArtifact(artifactQueue.observe(item)), cardIndex })
     setPane(true)
   }
 
@@ -646,8 +690,9 @@ export function App() {
       if (!quiz) throw new Error('Open the original quiz session to continue.')
       if (detail?.session.id !== quiz.sessionId) {
         const request = ++loadingSession.current
-        detail = await api<SessionDetail>(`/sessions/${quiz.sessionId}`)
+        const response = await api<SessionDetail>(`/sessions/${quiz.sessionId}`)
         if (request !== loadingSession.current || sending.current) return
+        detail = rememberArtifacts(response)
         setSession(detail)
         setMode(detail.session.mode)
         setProjectId(detail.session.projectId ?? undefined)
@@ -665,6 +710,9 @@ export function App() {
   async function onArtifactAction(action: WorkspaceAction) {
     if (!artifact) return
     setIssue('')
+    if (action.type === 'quiz-next' || action.type === 'quiz-interaction' || action.type === 'review') {
+      await artifactQueue.finish(artifact.id)
+    }
     if (action.type === 'quiz-next') {
       const nextId = artifact.state?.nextQuizId
       if (typeof nextId === 'string') {
@@ -802,9 +850,10 @@ export function App() {
 
   async function authChanged() {
     const next = await api<Workspace>('/workspace?archived=true')
-    if (data?.user.id === next.user.id) { setData(next); return }
+    if (data?.user.id === next.user.id) { setData(rememberArtifacts(next)); return }
+    artifactQueue.clear()
     newSession(undefined, next.settings.defaultMode, false)
-    setData(next)
+    setData(rememberArtifacts(next))
     setSelection(configuredSelection(next))
     const draft = readDraft(next.user.id)
     sessionCreation.current = draft?.clientSessionId
@@ -848,7 +897,7 @@ export function App() {
     value={value} setValue={setValue} placeholder={showThread ? 'Continue with your tutor…' : current.placeholder}
     onDictate={text => setValue(previous => {
       const separator = previous && !/\s$/u.test(previous) ? ' ' : ''
-      return (previous + separator + text).slice(0, 12_000)
+      return (previous + separator + text).slice(0, learnerMessageLimit)
     })}
     files={files} setFiles={setFiles} linkedMaterials={linked} removeLinked={id => setLinked(previous => previous.filter(item => item.id !== id))}
     onSend={() => void send()} onStop={stopResponse} onProvider={() => showSettings('provider')}
@@ -982,6 +1031,7 @@ export function App() {
             {artifact ? <>
               <LearningWorkspace key={artifact.id} artifact={artifact} onPatch={patchArtifact} onAction={onArtifactAction}
                 onEdit={editArtifact} initialDueOnly={data?.settings.deckDueOnly}
+                saveIssue={artifactIssue && { ...artifactIssue, recover: () => artifactQueue.recover(artifact.id) }}
                 onQuizSummary={id => api<QuizSummary>(`/artifacts/${id}/quiz-summary`)}
                 expanded={expanded} onExpand={() => setExpanded(!expanded)} onClose={() => { setPane(false); setExpanded(false) }} />
               {artifact.data.type === 'material' && <div className="pane-actions"><button className="button primary" onClick={useMaterial}>Use as study source</button></div>}
@@ -1020,7 +1070,7 @@ export function App() {
               })
               await refresh()
               if (await openSession(created.session.id)) {
-                setValue(created.prompt.slice(0, 12_000))
+                setValue(created.prompt.slice(0, learnerMessageLimit))
                 setModal(null)
               }
             })}>Open branch</button>

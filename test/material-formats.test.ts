@@ -106,7 +106,7 @@ test('the tutor receives slide numbers and credits the matching study excerpt', 
       text: 'The slide explains acceleration. [M1]', activity: 'learning', components: [],
       materialEvidence: [{ id: 'M1', quote: 'Acceleration is change in velocity over time.' }],
     });
-    return Response.json({ choices: [{ message: { content } }] });
+    return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
   });
   const answer = await runTutor({
     mode: 'personal', sourceMode: 'materials', provider: { id: 'ollama', model: 'test' },

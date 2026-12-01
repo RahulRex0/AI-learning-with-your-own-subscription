@@ -8,9 +8,11 @@ The React workspace calls an Express API through the Next.js same-origin rewrite
 2. A study session keeps the chosen mode, project, linked parent session, and message history. The server assembles relevant recent messages, project knowledge, and selected material excerpts for a tutor request.
 3. The selected provider streams a response. The tutor treats documents and search results as quoted source data and gives the provider a bounded set of structured learning components.
 4. The validated reply can create saved artifacts. Artifact interactions update state in PostgreSQL so the learner can reopen a deck, roadmap, quiz, or simulation.
-5. Quiz evaluation, card recall, and assessed tutor responses add evidence to the learner’s concept model when memory is enabled.
+5. Finalized quiz evaluation and card recall add evidence to the learner’s concept model when memory is enabled.
 
 An edit or retry creates a linked session with a snapshot of messages before the chosen learner prompt. The prompt opens as an editable draft. Artifact state and assessment evidence belong to the sessions where they were recorded. Temporary sessions preserve their own transcript and activity state. They skip shared knowledge retrieval and mastery updates, and their decks stay out of the global revision queue.
+
+See [tutor policy and evaluation](tutor-quality.md) for input limits, intent, grading, and diagnostics. See [provider output and completion](provider-output.md) for endpoint capabilities.
 
 ## Learner model
 
@@ -21,6 +23,8 @@ Card ratings use a modified SM-2 schedule with four recall grades and a short re
 Quiz artifacts retain the study source scope across questions. Configured runs also save their format, difficulty, and question order. The server links advances to the next saved question and computes fixed-length results from the recorded outcomes. Results can be reopened without calling the model.
 
 Deck and roadmap edits lock the artifact and increment its content revision. The same database transaction remaps saved schedules and completion state to the updated content. Unchanged cards retain their schedules. Otherwise unchanged milestones retain completion through reorders and renames. The revision check prevents an outdated browser tab from applying a review or state change to a reordered item.
+
+Progress writes also compare and increment an independent state version in PostgreSQL. The startup migration adds version zero to existing rows without changing their saved state. Any state or content mutation advances this version, including reviews and grading. A stale progress save returns `artifact_state_conflict` with the latest authorized snapshot. The browser sends progress changes in order per activity and can replay a milestone toggle against newer progress while the content revision matches. Changes addressed to edited content must be reapplied against that content. Refresh older open tabs after deploying this version so they send the required state version.
 
 ## Add a provider
 

@@ -22,6 +22,7 @@ export type QuizSummary = {
   partial: number;
   incorrect: number;
   revealed: number;
+  skipped: number;
   strengths: string[];
   review: string[];
   nextStep: string;

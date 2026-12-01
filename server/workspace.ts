@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol.js';
+import { credentialSourceSchema, modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol.js';
 import { cookieOptions, type Account, viewAccount, workspaceAccount } from './auth.js';
 import { artifactFields, knowledgeFields, materialFields, messageFields, noteFields, pool, projectFields, reviewFields, sessionFields, transaction } from './db.js';
 import { accountFrom, HttpError, optionalId, ownedProject, ownedSession, title, uuid } from './http.js';
@@ -12,6 +12,7 @@ export const savedProviderSchema = z.object({
   id: providerIdSchema,
   model: z.string().trim().min(1).max(240).regex(/^[^\u0000-\u001f\u007f]+$/),
   reasoningEffort: z.enum(reasoningEfforts).optional(),
+  credentialSource: credentialSourceSchema.optional(),
 });
 const settings = z.object({
   appearance: z.enum(['light', 'dark', 'system']).optional(),
@@ -140,8 +141,9 @@ workspaceRoutes.post('/sessions', async (req, res) => {
   const project = payload.projectId === undefined ? parent?.projectId : payload.projectId;
   await ownedProject(project, user.id);
   const { rows: [session] } = await pool.query(
+    // The primary key and the composite ownership key can both detect a concurrent retry.
     `INSERT INTO study_sessions(user_id,project_id,parent_session_id,title,mode,temporary,id)
-      VALUES($1,$2,$3,$4,$5,$6,COALESCE($7::uuid,gen_random_uuid())) ON CONFLICT (id) DO NOTHING RETURNING ${sessionFields}`,
+      VALUES($1,$2,$3,$4,$5,$6,COALESCE($7::uuid,gen_random_uuid())) ON CONFLICT DO NOTHING RETURNING ${sessionFields}`,
     [user.id, project ?? null, parent?.id ?? null, payload.title ?? 'Untitled session', payload.mode, payload.temporary || parent?.temporary || false, payload.clientSessionId],
   );
   if (!session) {

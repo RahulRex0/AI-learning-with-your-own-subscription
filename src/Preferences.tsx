@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { ChevronDown, Download, KeyRound, LogOut, RefreshCw, Server, Shield, Trash2 } from 'lucide-react'
-import { standardReasoningEfforts, type ProviderSelection, type ReasoningEffort } from '../shared/protocol'
+import { standardReasoningEfforts, type CredentialSource, type ProviderSelection, type ReasoningEffort } from '../shared/protocol'
 import { api, type Settings, type Workspace } from './api'
 import { modeInfo, modeOrder } from './study'
 import { ChatGPTConnection } from './ChatGPTConnection'
@@ -29,6 +29,10 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
   const [draft, setDraft] = useState(selection)
   const [discovered, setDiscovered] = useState<{ providerId: string; models: string[] }>()
   const provider = data.providers.find(item => item.id === draft?.id)
+  const credentialSource: CredentialSource | undefined = provider?.acceptsUserKey
+    ? (provider.enabled && draft?.credentialSource === 'instance' ? 'instance' : 'user')
+    : undefined
+  const canRefreshModels = credentialSource === 'user' ? Boolean(draft?.apiKey?.trim()) : provider?.enabled
   const modelOptions = provider && discovered?.providerId === provider.id ? discovered.models : provider?.models ?? []
   const modelCapabilities = draft && provider && (
     provider.modelCapabilities?.[draft.model] ?? (provider.id !== 'chatgpt' || provider.defaultModel === draft.model ? provider.capabilities : undefined)
@@ -67,7 +71,8 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
     event.preventDefault()
     if (!draft) return
     void action(async () => {
-      const saved = draft.id === 'chatgpt' ? { ...draft, reasoningEffort: chosenEffort } : draft
+      const saved: ProviderSelection = draft.id === 'chatgpt' ? { ...draft, reasoningEffort: chosenEffort, credentialSource: undefined }
+        : { ...draft, credentialSource, apiKey: credentialSource === 'user' ? draft.apiKey?.trim() || undefined : undefined }
       const { apiKey: _apiKey, ...publicSelection } = saved
       await updateSettings({ provider: publicSelection })
       onSelection(saved)
@@ -94,7 +99,9 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
             <p className="field-help">Choose where Study AI runs your tutor. ChatGPT study requests use one approval per connection. Other cloud providers ask before each send.</p>
             <label>Provider <span className="select"><select value={draft?.id ?? ''} onChange={(event) => {
               const next = data.providers.find(item => item.id === event.target.value)
-              if (next) setDraft({ id: next.id, model: next.defaultModel })
+              if (next) setDraft({ id: next.id, model: next.defaultModel,
+                ...(next.acceptsUserKey && { credentialSource: next.enabled ? 'instance' : 'user' }),
+              })
             }}><option value="" disabled>Choose a provider</option>{data.providers.map(item => <option key={item.id} value={item.id}>{item.name}{!item.enabled && !item.acceptsUserKey ? item.id === 'chatgpt' ? ' (sign-in required)' : ' (server setup required)' : ''}</option>)}</select><ChevronDown size={15} /></span></label>
             {provider && draft && (
               <>
@@ -107,8 +114,10 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
                     <input list="provider-model-options" value={draft.model} maxLength={240} required onChange={event => setDraft({ ...draft, model: event.target.value, reasoningEffort: undefined })} />
                     <datalist id="provider-model-options">{modelOptions.map(model => <option key={model} value={model} />)}</datalist></>
                   }</label>
-                  <button className="button" type="button" disabled={busy || (!provider.enabled && !draft.apiKey)} onClick={() => void action(async () => {
-                    const { models } = await api<{ models: string[] }>(`/providers/${provider.id}/models`, 'POST', { ...(draft.apiKey ? { apiKey: draft.apiKey } : {}) })
+                  <button className="button" type="button" disabled={busy || !canRefreshModels} onClick={() => void action(async () => {
+                    const { models } = await api<{ models: string[] }>(`/providers/${provider.id}/models`, 'POST', {
+                      credentialSource, ...(credentialSource === 'user' && draft.apiKey?.trim() ? { apiKey: draft.apiKey.trim() } : {}),
+                    })
                     setDiscovered({ providerId: provider.id, models })
                     if (provider.id === 'chatgpt') await onDataChange()
                   }, 'Model list refreshed.')}><RefreshCw size={14} /> Refresh models</button>
@@ -120,9 +129,17 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
                   }}>
                     <ReasoningEffortOptions efforts={effortOptions} defaultEffort={modelCapabilities?.defaultReasoningEffort} />
                   </select><ChevronDown size={15} /></span></label> : null}
-                {provider.acceptsUserKey && (
-                  <label><span><KeyRound size={14} /> API key {provider.enabled ? '(optional)' : ''}</span>
-                    <input type="password" autoComplete="off" value={draft.apiKey ?? ''} placeholder={provider.enabled ? 'Use your own API key' : 'Enter your provider API key'} onChange={event => setDraft({ ...draft, apiKey: event.target.value })} />
+                {provider.enabled && credentialSource && <label>Inference access <span className="select">
+                  <select value={credentialSource} onChange={event => setDraft({
+                    ...draft, credentialSource: event.target.value === 'instance' ? 'instance' : 'user',
+                    apiKey: event.target.value === 'instance' ? undefined : draft.apiKey,
+                  })}>
+                    <option value="instance">Use instance access</option>
+                    <option value="user">Use my API key</option>
+                  </select><ChevronDown size={15} /></span></label>}
+                {credentialSource === 'user' && (
+                  <label><span><KeyRound size={14} /> API key</span>
+                    <input type="password" autoComplete="off" value={draft.apiKey ?? ''} placeholder="Enter your provider API key" onChange={event => setDraft({ ...draft, apiKey: event.target.value })} />
                     <small>This key stays in this tab until you reload. Provider API usage may incur charges.</small>
                   </label>
                 )}

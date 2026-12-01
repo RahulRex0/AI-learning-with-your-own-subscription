@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export const learnerMessageLimit = 16_000;
+
 export const modes = ['adaptive', 'personal', 'flashcards', 'plan', 'quiz'] as const;
 export const modeSchema = z.enum(modes);
 export type Mode = z.infer<typeof modeSchema>;
@@ -14,18 +16,23 @@ export const standardReasoningEfforts = ['low', 'medium', 'high'] as const;
 export const reasoningEfforts = ['none', 'minimal', ...standardReasoningEfforts, 'xhigh', 'max', 'ultra'] as const;
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
 export type Funding = 'user-key' | 'server-key' | 'local' | 'server-endpoint' | 'chatgpt-plan';
+export const credentialSourceSchema = z.enum(['user', 'instance']);
+export type CredentialSource = z.infer<typeof credentialSourceSchema>;
 
 export interface ProviderSelection {
   id: ProviderId;
   model: string;
   reasoningEffort?: ReasoningEffort;
   apiKey?: string;
+  credentialSource?: CredentialSource;
 }
+
+export type StructuredOutputMode = 'json-schema' | 'json-object' | 'prompt-json';
 
 export interface ProviderCapabilities {
   text: true;
   streaming: true;
-  structuredOutputs: 'validated';
+  structuredOutputs: StructuredOutputMode;
   reasoningEffort: boolean;
   reasoningEfforts?: ReasoningEffort[];
   defaultReasoningEffort?: ReasoningEffort;
@@ -58,6 +65,13 @@ export const activities = [
 ] as const;
 export const activitySchema = z.enum(activities);
 export type Activity = z.infer<typeof activitySchema>;
+
+export const interactionIntentSchema = z.enum(['explain', 'worked_example', 'practice', 'grade']);
+export type InteractionIntent = z.infer<typeof interactionIntentSchema>;
+
+export function normalizeChoice(value: string): string {
+  return value.normalize('NFC').trim();
+}
 
 const title = z.string().trim().min(1).max(140);
 const brief = z.string().trim().min(1).max(380);
@@ -99,7 +113,7 @@ const quiz = z.object({
   type: z.literal('quiz'),
   title,
   question: detail,
-  options: z.array(brief).max(6),
+  options: z.array(z.string().min(1).max(380).refine(value => normalizeChoice(value).length > 0)).max(6),
   correctIndex: z.number().int().min(0).max(5).optional(),
   hint: detail.optional(),
   hints: z.array(detail).max(3).optional(),
@@ -128,9 +142,9 @@ const conceptMap = z.object({
 });
 const sources = z.object({ type: z.literal('sources'), title, sources: z.array(sourceSchema).min(1).max(8) });
 
-export const componentSchema = z.discriminatedUnion('type', [
-  flashcards, roadmap, quiz, simulation, graph, conceptMap, sources,
-]);
+const tutorComponents = [flashcards, roadmap, quiz, simulation, graph, conceptMap] as const;
+export const tutorComponentSchema = z.discriminatedUnion('type', tutorComponents);
+export const componentSchema = z.discriminatedUnion('type', [...tutorComponents, sources]);
 export type Component = z.infer<typeof componentSchema>;
 
 export const assessmentSchema = z.object({

@@ -81,7 +81,7 @@ const upstream = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     const { messages } = JSON.parse(body);
-    const { learnerRequest, recentQuizQuestions } = JSON.parse(messages.at(-1).content);
+    const { learnerRequest, operation, quizTopic, recentQuizQuestions } = JSON.parse(messages.at(-1).content);
     const previous = messages.map(message => message.content).join(' ');
     if (learnerRequest.startsWith('Retry browser fixture') && !failedRequests.has(learnerRequest)) {
       failedRequests.add(learnerRequest);
@@ -90,11 +90,18 @@ const upstream = createServer(async (request, response) => {
     }
 
     let reply = { text: 'The fixture tutor answered your question.', activity: 'learning', components: [] };
-    if (learnerRequest === 'Teach me Python list basics') {
+    if (learnerRequest === 'Create a roadmap for artifact state checks.') {
+      reply = { text: 'Here is your roadmap.', activity: 'planning', components: [{
+        type: 'roadmap', title: 'State checks roadmap', steps: [
+          { title: 'Read the source', description: 'Read the fixture source.' },
+          { title: 'Summarize the source', description: 'Summarize the fixture source.' },
+        ],
+      }] };
+    } else if (learnerRequest === 'Teach me Python list basics') {
       reply = { ...reply, text: 'Python lists are ordered and mutable. Would you like me to make four flashcards?' };
-    } else if (learnerRequest.startsWith('Create the flashcards')) {
+    } else if (operation === 'Make the flashcards previously offered for the current lesson.' || learnerRequest.startsWith('Create the flashcards')) {
       reply = { text: 'Here are your four flashcards.', activity: 'reviewing', components: [{ type: 'flashcards', title: 'Python list flashcards', cards }] };
-    } else if (learnerRequest.startsWith('Create a beginner quiz') || learnerRequest.startsWith('Ask the next quiz question')) {
+    } else if (learnerRequest.startsWith('Create a beginner quiz') || typeof quizTopic === 'string') {
       const used = JSON.stringify(recentQuizQuestions ?? '') + previous;
       const question = questions.find(item => !used.includes(item.question));
       if (!question) throw new Error('The quiz fixture ran out of questions.');
@@ -109,6 +116,7 @@ const upstream = createServer(async (request, response) => {
     for (const content of [output.slice(0, 40), output.slice(40)]) {
       response.write('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\n');
     }
+    response.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
     response.end('data: [DONE]\n\n');
   } catch (error) {
     console.error('Browser fixture failed:', error);
@@ -153,6 +161,8 @@ try {
     SIWC_TOKEN_KEY: '',
     SECURE_COOKIES: 'false',
     TRUST_PROXY_HOPS: '0',
+    STUDY_TRUSTED_LOCAL_INFERENCE: 'true',
+    STUDY_CONTEXT_WINDOW_TOKENS: '8192',
   };
   const build = await Promise.race([start(['node_modules/next/dist/bin/next', 'build'], env), stopping]);
   if (build) {

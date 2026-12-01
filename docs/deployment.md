@@ -38,6 +38,32 @@ Use your own hostname and set its DNS records for the proxy. Set `TRUST_PROXY_HO
 
 Use API-key or privately hosted inference providers for a public instance. Hosted ChatGPT plan usage requires a separate provider integration. [OpenAI’s hosted partner interest form](https://openai.com/form/sign-in-with-chatgpt-interest/)
 
+### Instance-funded inference
+
+Public instances require an operator grant before an account can use an instance API key or a server-managed endpoint, including keyless loopback Ollama and LM Studio. A local endpoint can forward work to a paid service. Guests can connect their own keys for the built-in cloud providers. An OpenAI-compatible endpoint needs a grant even when the learner supplies a key, since the endpoint operator controls how it authenticates and pays for requests.
+
+Approve an existing registered account by its UUID after verifying its owner. Study AI does not verify email ownership at signup, so use a verified account UUID for the grant. Run the following statements as the database operator, substituting the approved UUID. To revoke access, run the second statement.
+
+```sql
+INSERT INTO shared_inference_grants (user_id)
+SELECT id FROM users WHERE id = '<approved-account-uuid>' AND email IS NOT NULL
+ON CONFLICT DO NOTHING;
+
+DELETE FROM shared_inference_grants WHERE user_id = '<approved-account-uuid>';
+```
+
+A registered account and a public session cookie do not confer a grant. Approved users can choose **Use instance access** in AI provider settings. A request that uses a learner’s own key stays with that key, and the key must be re-entered after the tab reloads. Existing saved cloud or compatible provider preferences without an access choice may need to be saved again.
+
+For a trusted native installation, set `STUDY_TRUSTED_LOCAL_INFERENCE=true` with both `HOST` and `WEB_HOST` set to `127.0.0.1` and `TRUST_PROXY_HOPS=0`. Leave `APP_ORIGIN` unset or use `http://127.0.0.1:5173` with the configured web port. Keep this switch off when the app is reachable through a proxy, tunnel, port forward, or container web binding. On Compose, use registered-account grants for instance-funded providers. In trusted-native mode, keyless loopback inference is unmetered. Point it at a dedicated local daemon and disable the daemon's cloud services if the installation must stay local.
+
+With Ollama, configure `OLLAMA_NO_CLOUD=1` on the Ollama process and restart it for an offline runtime. The accountless quality-check CLI can invoke a keyless loopback runtime with explicit live execution. Use a dedicated local model with cloud features disabled when running it without the paid-inference opt-in. [Ollama local configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+
+Shared inference limits are enforced across workers connected to the same PostgreSQL database and schema. Configure the same six `STUDY_INFERENCE_*` values on every worker. Defaults allow 40 requests, 500,000 estimated tokens and two simultaneous generations per account, with 400 requests, 4,000,000 estimated tokens and eight simultaneous generations across the instance. Set a limit to zero to block all instance-funded generation. Daily budgets reset at midnight UTC.
+
+Each admitted upstream attempt reserves estimated input and maximum output tokens. A completed attempt with reported token usage replaces its estimate with the measured count. An attempt without usable usage data, including a failed or cancelled call, keeps its estimate because provider processing may already have started. Completion, failure, and cancellation release the concurrency slot. If a worker exits or loses the database connection before releasing its slot, the slot expires after five minutes. Usage rows record the account UUID and quota data, and admission prunes rows older than the previous UTC day.
+
+Token budgets are approximate admission controls. Configure provider-side spending limits where available, since provider billing, token accounting, and rate limits can differ. The startup schema migration creates the grant and quota tables. Apply the migration before directing traffic to upgraded workers.
+
 ## Back up a Compose database
 
 ```sh

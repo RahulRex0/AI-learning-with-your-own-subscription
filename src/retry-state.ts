@@ -1,12 +1,15 @@
 import { z } from 'zod'
-import { modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol'
+import { credentialSourceSchema, learnerMessageLimit, modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol'
 import { quizOptionsSchema } from '../shared/quiz'
 
 const draftSchema = z.object({
-  value: z.string().max(12_000), materialIds: z.array(z.string()).max(10), unuploadedFiles: z.number().int().min(0).max(4),
+  value: z.string().max(learnerMessageLimit), materialIds: z.array(z.string()).max(10), unuploadedFiles: z.number().int().min(0).max(4),
   mode: modeSchema, quizOptions: quizOptionsSchema, sourcesOnly: z.boolean(), search: z.boolean(), searchQuery: z.string().max(400),
   projectId: z.string().optional(), parentSessionId: z.string().optional(), temporary: z.boolean(),
-  provider: z.object({ id: providerIdSchema, model: z.string(), reasoningEffort: z.enum(reasoningEfforts).optional() }).optional(),
+  provider: z.object({
+    id: providerIdSchema, model: z.string(), reasoningEffort: z.enum(reasoningEfforts).optional(),
+    credentialSource: credentialSourceSchema.optional(),
+  }).optional(),
 })
 const draftEntrySchema = z.object({
   draft: draftSchema, revision: z.uuid(), clientSessionId: z.uuid().optional(), pendingMaterialIds: z.array(z.uuid()).max(10).optional(),

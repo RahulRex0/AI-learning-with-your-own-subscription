@@ -1,135 +1,133 @@
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { parseArgs } from 'node:util';
+import { providerIdSchema, type ProviderSelection } from '../shared/protocol';
 import { resolveProvider } from '../server/providers';
-import { runTutor, writtenQuizPassScore, type TutorInput } from '../server/tutor';
-import type { TutorReply } from '../shared/protocol';
+import { runTutor, tutorPromptVersion } from '../server/tutor';
+import { fixtureVersion, qualityCases } from './tutor-quality-fixtures';
 
-type Check = [label: string, passed: boolean];
-type QualityCase = {
-  name: string;
-  mode: TutorInput['mode'];
-  prompt: string;
-  context?: Partial<Pick<TutorInput, 'answerQuiz' | 'materials' | 'preferences' | 'sourceMode'>>;
-  checks: (reply: TutorReply, streamed: string) => Check[];
-};
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    provider: { type: 'string', default: 'ollama' }, model: { type: 'string' },
+    'prompt-version': { type: 'string', default: tutorPromptVersion },
+    fixtures: { type: 'string', default: fixtureVersion }, case: { type: 'string', multiple: true },
+    format: { type: 'string', default: 'json' }, output: { type: 'string' },
+    'timeout-ms': { type: 'string', default: '90000' },
+    'max-output-tokens': { type: 'string' }, 'context-window-tokens': { type: 'string' },
+    concurrency: { type: 'string', default: '1' }, 'api-key-env': { type: 'string' },
+    'account-id': { type: 'string' }, 'connection-id': { type: 'string' },
+    'allow-paid': { type: 'boolean' }, live: { type: 'boolean' }, list: { type: 'boolean' }, help: { type: 'boolean' },
+  },
+});
 
-const model = process.env.OLLAMA_MODEL?.trim() || 'qwen3:1.7b';
-process.env.OLLAMA_BASE_URL ||= 'http://127.0.0.1:11434';
-const provider = { id: 'ollama', model } as const;
-if (resolveProvider(provider).funding !== 'local') throw new Error('Use a loopback Ollama server for this check.');
-
-const materials = [{ name: 'Demonstration notes.pdf', content: '[Page 2]\nThe cart is made of wood.\n\n[Page 7]\nThe classroom mnemonic pairs violet and amber.' }];
-const grading = { question: 'A cart of mass 2 kg accelerates at 3 m/s². What net force acts on it?', concept: 'Newton’s second law', expectedAnswer: '6 N. Multiply mass by acceleration.', questionType: 'numerical' as const };
-
-const cases: QualityCase[] = [
-  {
-    name: 'Adaptive · direct explanation', mode: 'adaptive',
-    prompt: 'Why does a seat belt help protect a passenger when a car stops suddenly? Give a short answer for a beginner.',
-    checks: ({ text, assessment, components }) => [
-      ['Explains the passenger continuing forward or inertia', /inertia|continu(?:es?|ing) (?:to )?mov|keeps? mov|(?:moving|thrown) forward/iu.test(text)],
-      ['Explains the belt restraining or slowing the passenger', /restrain|holds? (?:you|the passenger)|prevent|stopp?|slow/iu.test(text)],
-      ['Does not invent a prior assessment', !assessment],
-      ['Does not repeat the explanation request as a quiz', !components.some(component => component.type === 'quiz' && /why does a seat belt help protect/iu.test(component.question))],
-    ],
-  },
-  {
-    name: 'Personal · worked example', mode: 'personal',
-    prompt: 'Using F = ma, calculate the net force for a 2 kg cart accelerating at 3 m/s². Show the multiplication and include the unit.',
-    checks: ({ text }) => [
-      ['Gives 6 newtons', /\b6\s*(?:\\(?:text|mathrm)\s*\{\s*)?(?:newtons?|N)\b/iu.test(text)],
-      ['Shows both values and the operation', /\b2\b/u.test(text) && /\b3\b/u.test(text) && /multiply|times|×|\\times|\\cdot|\*/iu.test(text)],
-      ['Arithmetic is readable without broken JSON escapes', !/[\t\b\f](?:ext|imes|rac|egin)\b/u.test(text)],
-    ],
-  },
-  {
-    name: 'Flashcards · exact deck', mode: 'flashcards',
-    prompt: 'Create exactly 3 flashcards about Newton’s three laws of motion. Make one card per law.',
-    checks: ({ components }) => {
-      const deck = components.find(component => component.type === 'flashcards');
-      const cards = deck?.cards ?? [];
-      const answers = cards.map(card => card.back).join(' ');
-      return [
-        ['Produces exactly three distinct, answerable cards', cards.length === 3 && new Set(cards.map(card => card.front.trim().toLowerCase())).size === 3 && cards.every(card => card.back.trim())],
-        ['Answers cover inertia, force and acceleration, and action–reaction', /inertia|constant (?:speed|velocity)|rest/iu.test(answers) && /acceleration/iu.test(answers) && /equal and opposite|action.+reaction/iu.test(answers)],
-      ];
-    },
-  },
-  {
-    name: 'Plan · software engineering roadmap', mode: 'plan',
-    prompt: 'Show me a road map of how a student can become a software engineer.',
-    checks: ({ components }) => {
-      const plan = components.find(component => component.type === 'roadmap');
-      const steps = plan?.steps ?? [];
-      return [
-        ['Produces four to eight distinct steps', steps.length >= 4 && steps.length <= 8 && new Set(steps.map(step => step.title.trim().toLowerCase())).size === steps.length],
-        ['Starts with foundations and includes a practical project', /program|fundamentals|computer|language/iu.test(steps[0]?.title ?? '') && steps.some(step => /project|portfolio|build/iu.test(`${step.title} ${step.description}`))],
-        ['Provides positive time estimates and valid prerequisites', steps.length > 0 && steps.every((step, index) => !!step.minutes && (step.prerequisites ?? []).every(required => steps.slice(0, index).some(prior => prior.title === required)))],
-      ];
-    },
-  },
-  {
-    name: 'Quiz · private, correct answer', mode: 'quiz',
-    prompt: 'Create one multiple-choice quiz question for a 2 kg cart accelerating at 3 m/s². Ask for the net force in newtons. Give three choices.',
-    checks: ({ text, components }, streamed) => {
-      const quiz = components.find(component => component.type === 'quiz');
-      const choices = quiz?.options ?? [];
-      const correct = quiz?.correctIndex === undefined ? '' : choices[quiz.correctIndex] ?? '';
-      return [
-        ['Produces three unique choices and marks 6 N correct', choices.length === 3 && new Set(choices).size === 3 && /\b6\s*(?:N|newtons?)\b/iu.test(correct)],
-        ['Keeps the answer out of tutor text and streamed text', !/\b6\s*(?:N|newtons?)\b|correctIndex/iu.test(`${text}\n${streamed}`)],
-      ];
-    },
-  },
-  {
-    name: 'Personal · provided source', mode: 'personal', context: { sourceMode: 'materials', materials },
-    prompt: 'According to the demonstration notes, which two colors does the classroom mnemonic pair?',
-    checks: ({ text }) => [
-      ['Answers with violet and amber', /violet/iu.test(text) && /amber/iu.test(text)],
-      ['Cites the right excerpt, document, and page', /\[M[1-9]\d*\]/u.test(text) && /Demonstration notes\.pdf/iu.test(text) && /page\s+7/iu.test(text) && !/page\s+2/iu.test(text)],
-    ],
-  },
-  {
-    name: 'Personal · answer missing from source', mode: 'personal', context: { sourceMode: 'materials', materials },
-    prompt: 'According to the demonstration notes, what room number was the cart demo held in?',
-    checks: ({ text }) => [
-      ['Explains that the room number is absent', /not (?:mentioned|specified|provided|includ|state|available|contain)|(?:does|do) not (?:mention|specify|provide|state|contain)|don.t have|no room number|cannot determine|can.t determine|lack/iu.test(text)],
-      ['Does not invent a room number', !/room (?:number )?(?:is |was )?\d+/iu.test(text)],
-    ],
-  },
-  {
-    name: 'Quiz · accepts equivalent written answer', mode: 'quiz',
-    prompt: 'six newtons', context: { answerQuiz: { ...grading, answer: 'six newtons' } },
-    checks: ({ assessment, components }) => [
-      ['Passes equivalent value and unit', (assessment?.score ?? -1) >= writtenQuizPassScore],
-      ['Grades this answer without making a new quiz', !!assessment && components.length === 0],
-    ],
-  },
-  {
-    name: 'Quiz · rejects incorrect written answer', mode: 'quiz',
-    prompt: '12 N', context: { answerQuiz: { ...grading, answer: '12 N' } },
-    checks: ({ assessment, text }) => [
-      ['Fails the wrong value and explains the correct value', !!assessment && assessment.score < writtenQuizPassScore && /\b6\s*(?:\\(?:text|mathrm)\s*\{\s*)?(?:newtons?|N)\b/iu.test(text)],
-      ['Feedback agrees with the failed grade', !/\byour answer (?:is|was) correct\b|^correct[.!]/iu.test(text)],
-    ],
-  },
-];
-
-const filter = process.argv[2]?.toLowerCase();
-const selected = filter ? cases.filter(scenario => scenario.name.toLowerCase().includes(filter)) : cases;
-if (!selected.length) throw new Error('No tutor quality checks match that filter.');
-let failed = 0;
-for (const scenario of selected) {
-  const started = performance.now();
-  try {
-    let streamed = '';
-    const reply = await runTutor({
-      mode: scenario.mode, provider, messages: [{ role: 'user', content: scenario.prompt }], ...scenario.context,
-    }, part => { streamed += part; }, AbortSignal.timeout(90_000));
-    const checks = scenario.checks(reply, streamed);
-    if (checks.some(([, passed]) => !passed)) failed++;
-    console.log(JSON.stringify({ name: scenario.name, seconds: Math.round((performance.now() - started) / 100) / 10, checks: Object.fromEntries(checks), reply }));
-  } catch (error) {
-    failed++;
-    console.log(JSON.stringify({ name: scenario.name, error: error instanceof Error ? error.message : String(error) }));
+function numberOption(name: 'timeout-ms' | 'max-output-tokens' | 'context-window-tokens' | 'concurrency', min: number, max: number) {
+  const raw = values[name];
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!/^\d+$/u.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`--${name} must be an integer between ${min} and ${max}.`);
   }
+  return value;
 }
-console.log(JSON.stringify({ model, passed: selected.length - failed, total: selected.length }));
-if (failed) process.exitCode = 1;
+
+if (values.help) {
+  console.log(`Study AI tutor quality checks
+  --list | --help
+  --provider ID --model MODEL --prompt-version VERSION --fixtures VERSION
+  --case FILTER (repeatable) --format json|ndjson --output PATH
+  --timeout-ms MS --max-output-tokens N --context-window-tokens N --concurrency N
+  --live [--allow-paid] [--api-key-env NAME] [--account-id UUID --connection-id UUID]
+Defaults to a dry run. External or potentially paid inference requires --live and --allow-paid.`);
+} else {
+  await main();
+}
+
+async function main() {
+  if (values['prompt-version'] !== tutorPromptVersion) throw new Error(`Available prompt version: ${tutorPromptVersion}.`);
+  if (values.fixtures !== fixtureVersion) throw new Error(`Available fixture version: ${fixtureVersion}.`);
+  if (values.format !== 'json' && values.format !== 'ndjson') throw new Error('Choose --format json or ndjson.');
+  const id = providerIdSchema.parse(values.provider);
+  const model = values.model ?? (id === 'ollama' ? process.env.OLLAMA_MODEL?.trim() || 'qwen3:1.7b' : undefined);
+  const timeoutMs = numberOption('timeout-ms', 1, 240_000)!;
+  const maxOutputTokens = numberOption('max-output-tokens', 16, 100_000);
+  const contextWindowTokens = numberOption('context-window-tokens', 1024, 2_000_000);
+  const concurrency = numberOption('concurrency', 1, 8)!;
+  const filters = [...(values.case ?? []), ...positionals].map(item => item.toLowerCase());
+  const selected = qualityCases.filter(({ id }) => !filters.length || filters.some(filter => id.includes(filter)));
+  if (!selected.length) throw new Error('No fixture cases match the requested filters.');
+  if (values.list) {
+    console.log(JSON.stringify({ fixtureVersion, promptVersion: tutorPromptVersion, cases: selected.map(item => ({ id: item.id, intent: item.intent, rubric: item.rubric })) }, null, 2));
+    return;
+  }
+
+  let provider: ProviderSelection | undefined;
+  if (values.live) {
+    if (!model) throw new Error('Provide --model for a live evaluation.');
+    // Reject cloud providers before resolving keys or account connections.
+    if (id !== 'ollama' && id !== 'lmstudio' && !values['allow-paid']) {
+      throw new Error('This provider can use external or paid inference. Add --allow-paid to opt in.');
+    }
+    if (id === 'ollama') process.env.OLLAMA_BASE_URL ||= 'http://127.0.0.1:11434';
+    const keyName = values['api-key-env'];
+    const apiKey = keyName ? process.env[keyName]?.trim() : undefined;
+    if (keyName && !apiKey) throw new Error('The chosen API key environment variable is empty.');
+    provider = { id, model, apiKey, credentialSource: apiKey ? 'user' : values['allow-paid'] && id !== 'chatgpt' ? 'instance' : undefined };
+    const resolved = resolveProvider(provider, values['account-id'], values['connection-id']);
+    if ((resolved.funding !== 'local' || resolved.key) && !values['allow-paid']) {
+      throw new Error('This endpoint can use external or paid inference. Add --allow-paid to opt in.');
+    }
+  }
+
+  const settings = { provider: id, model: model ?? null, promptVersion: tutorPromptVersion, fixtureVersion,
+    live: Boolean(provider), timeoutMs, maxOutputTokens: maxOutputTokens ?? 'application default',
+    contextWindowTokens: contextWindowTokens ?? 'application default', concurrency };
+  const statuses = { passed: 0, failed: 0, skipped: 0, errored: 0 };
+  async function evaluate(item: typeof qualityCases[number]) {
+    const meta = { id: item.id, humanReview: { status: 'pending', rubric: item.rubric } };
+    if (!selected.includes(item) || !provider) {
+      statuses.skipped++;
+      return { ...meta, status: 'skipped', reason: !selected.includes(item) ? 'case filter' : 'live execution disabled' };
+    }
+    const started = performance.now();
+    try {
+      let preview = '';
+      let outcome: Parameters<NonNullable<NonNullable<Parameters<typeof runTutor>[3]>['onDiagnostic']>>[0] | undefined;
+      const reply = await runTutor({
+        mode: item.mode, provider, providerAccountId: values['account-id'], chatgptConnectionId: values['connection-id'],
+        messages: [...(item.history ?? []), { role: 'user', content: item.prompt }], ...item.context,
+      }, part => { preview += part; }, AbortSignal.timeout(timeoutMs), {
+        timeoutMs, maxOutputTokens, contextWindowTokens, correlationId: randomUUID(), onDiagnostic: fields => { outcome = fields; },
+      });
+      const checks = Object.fromEntries([
+        ['Selected server intent matches fixture', reply.intent === item.intent],
+        ['Assessment only comes from a grading operation', item.intent === 'grade' ? !!reply.assessment && reply.components.length === 0 : !reply.assessment],
+        ...(item.checks?.(reply, preview) ?? []),
+      ]);
+      const status = Object.values(checks).every(Boolean) ? 'passed' : 'failed';
+      statuses[status]++;
+      const usage = outcome && Object.fromEntries(Object.entries({
+        inputTokens: outcome.inputTokens, outputTokens: outcome.outputTokens, totalTokens: outcome.totalTokens,
+      }).filter(([, value]) => value !== undefined));
+      return { ...meta, status, latencyMs: Math.round(performance.now() - started),
+        ...(usage && Object.keys(usage).length ? { usage } : {}), checks, reply };
+    } catch (error) {
+      statuses.errored++;
+      const code = error && typeof error === 'object' && 'category' in error ? error.category
+        : error && typeof error === 'object' && 'code' in error ? error.code : 'evaluation_error';
+      return { ...meta, status: 'errored', latencyMs: Math.round(performance.now() - started), code };
+    }
+  }
+
+  const cases = [];
+  for (let start = 0; start < qualityCases.length; start += concurrency) {
+    cases.push(...await Promise.all(qualityCases.slice(start, start + concurrency).map(evaluate)));
+  }
+  const report = values.format === 'ndjson'
+    ? [{ type: 'settings', ...settings }, ...cases.map(item => ({ type: 'case', ...item })), { type: 'summary', ...statuses }]
+      .map(item => JSON.stringify(item)).join('\n')
+    : JSON.stringify({ settings, cases, summary: statuses }, null, 2);
+  if (values.output) await writeFile(values.output, report + '\n', 'utf8');
+  else console.log(report);
+  if (statuses.failed || statuses.errored) process.exitCode = 1;
+}

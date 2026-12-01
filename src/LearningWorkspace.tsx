@@ -11,6 +11,7 @@ import { artifactRevision, type ArtifactEdit } from '../shared/artifact-edit'
 import type { Component } from '../shared/protocol'
 import { quizRunSchema, type QuizSummary } from '../shared/quiz'
 import { ArtifactEditor } from './ArtifactEditor'
+import type { ArtifactStateMutation } from './artifact-state'
 import './workspace.css'
 
 type ComponentType = Component['type']
@@ -39,14 +40,15 @@ export type WorkspaceAction =
   | { type: 'review'; cardIndex: number; rating: Rating }
   | { type: 'study' | 'flashcards' | 'quiz' | 'adaptive' | 'discuss'; topic: string }
   | { type: 'quiz-next' }
-  | { type: 'quiz-interaction'; action: 'hint' | 'answer' | 'reveal'; answer?: number | string }
+  | { type: 'quiz-interaction'; action: 'hint' | 'answer' | 'reveal' | 'skip'; answer?: number | string }
 
 interface WorkspaceProps {
   artifact: WorkspaceArtifact
-  onPatch: (patch: Record<string, unknown>) => void
+  onPatch: (mutation: ArtifactStateMutation) => void
   onAction?: (action: WorkspaceAction) => void | Promise<void>
   onEdit?: (edit: ArtifactEdit) => Promise<void>
   onQuizSummary?: (id: string) => Promise<QuizSummary>
+  saveIssue?: { message: string; retryable: boolean; recover: () => void }
   initialDueOnly?: boolean
   onClose?: () => void
   onExpand?: () => void
@@ -117,7 +119,7 @@ export function ArtifactCard({ artifact, onOpen }: { artifact: WorkspaceArtifact
 }
 
 export function LearningWorkspace({
-  artifact, onPatch, onAction, onEdit, onQuizSummary, initialDueOnly, onClose, onExpand, expanded, className = '',
+  artifact, onPatch, onAction, onEdit, onQuizSummary, saveIssue, initialDueOnly, onClose, onExpand, expanded, className = '',
 }: WorkspaceProps) {
   const { data, state = {} } = artifact
   const [editing, setEditing] = useState(false)
@@ -150,6 +152,12 @@ export function LearningWorkspace({
         </div>
       </header>
       <div className="lw-body" key={artifact.id}>
+        {saveIssue && <>
+          <p className="lw-feedback lw-wrong" role="alert">{saveIssue.message}</p>
+          <button type="button" className="lw-secondary" onClick={saveIssue.recover}>
+            {saveIssue.retryable ? 'Retry saving changes' : 'Dismiss save notice'}
+          </button>
+        </>}
         {editing && editable && onEdit && <ArtifactEditor data={data} revision={artifactRevision(state)} onSave={onEdit} onClose={() => setEditing(false)} />}
         {!editing && data.type === 'flashcards' && <Deck data={data} state={state} initialDueOnly={initialDueOnly} onPatch={onPatch} onAction={onAction} />}
         {!editing && data.type === 'roadmap' && <Roadmap data={data} state={state} onPatch={onPatch} onAction={onAction} />}
@@ -201,7 +209,7 @@ function Deck({ data, state, onPatch, onAction, initialDueOnly = false }: Intera
 
   function move(offset: number) {
     const target = visible[Math.max(0, Math.min(visible.length - 1, position + offset))]
-    if (target) onPatch({ index: target.index, revealed: false })
+    if (target) onPatch({ type: 'set', values: { index: target.index, revealed: false } })
   }
 
   async function rate(rating: Rating) {
@@ -211,7 +219,7 @@ function Deck({ data, state, onPatch, onAction, initialDueOnly = false }: Intera
     try {
       await onAction({ type: 'review', cardIndex: entry.index, rating })
       const nextPosition = reviewOnly ? (position + 1 < visible.length ? position + 1 : Math.max(0, position - 1)) : (position + 1) % visible.length
-      onPatch({ index: visible[nextPosition].index, revealed: false })
+      onPatch({ type: 'set', values: { index: visible[nextPosition].index, revealed: false } })
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not save this review.')
     } finally {
@@ -225,7 +233,7 @@ function Deck({ data, state, onPatch, onAction, initialDueOnly = false }: Intera
         <span>{due.length} due · {data.cards.length} cards</span>
         <button type="button" className="lw-link-button" disabled={pending} onClick={() => {
           setReviewOnly(value => !value)
-          onPatch({ index: reviewOnly ? 0 : due[0]?.index ?? 0, revealed: false })
+          onPatch({ type: 'set', values: { index: reviewOnly ? 0 : due[0]?.index ?? 0, revealed: false } })
         }}>{reviewOnly ? 'Show all' : 'Due only'}</button>
       </div>
       {entry ? (
@@ -235,7 +243,9 @@ function Deck({ data, state, onPatch, onAction, initialDueOnly = false }: Intera
           </div>
           <button type="button" className={`lw-flip-card ${revealed ? 'lw-revealed' : ''}`}
             onClick={event => {
-              if (!touchOrigin.current.moved || event.detail === 0) onPatch({ revealed: !revealed })
+              if (!touchOrigin.current.moved || event.detail === 0) {
+                onPatch({ type: 'set', values: { index: entry.index, revealed: !revealed } })
+              }
               touchOrigin.current.moved = false
             }}
             onTouchStart={event => {
@@ -307,7 +317,8 @@ function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>
           const done = completed.includes(index)
           return (
             <li className={`lw-step ${done ? 'lw-step-done' : ''}`} key={`${index}-${step.title}`}>
-              <button type="button" className="lw-step-toggle" aria-expanded={index === open} onClick={() => onPatch({ expanded: index === open ? -1 : index })}>
+              <button type="button" className="lw-step-toggle" aria-expanded={index === open}
+                onClick={() => onPatch({ type: 'set', values: { expanded: index === open ? -1 : index } })}>
                 <span className="lw-step-number">{done ? <Check size={16} /> : index + 1}</span>
                 <span><strong>{step.title}</strong>{step.minutes && <small>{step.minutes} min</small>}</span>
                 <ChevronDown size={16} className="lw-step-chevron" />
@@ -327,7 +338,7 @@ function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>
                         onClick={() => void onAction({ type, topic: step.concept ?? step.title })}>{label}</button>
                     ))}
                     <button type="button" className="lw-secondary" aria-pressed={done}
-                      onClick={() => onPatch({ completed: done ? completed.filter(item => item !== index) : [...completed, index] })}>
+                      onClick={() => onPatch({ type: 'roadmap-step', index, completed: !done })}>
                       <Check size={15} /> {done ? 'Mark incomplete' : 'Mark complete'}
                     </button>
                   </div>
@@ -344,7 +355,8 @@ function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>
 function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<'quiz'> & { loadSummary?: () => Promise<QuizSummary> }) {
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
-  const [draft, setDraft] = useState(textValue(state.draft))
+  const [editedDraft, setEditedDraft] = useState<string>()
+  const draft = editedDraft ?? textValue(state.draft)
   const [summary, setSummary] = useState<QuizSummary>()
   const questionId = useId()
   const choice = numeric(state.choice, numeric(state.answer, -1))
@@ -361,7 +373,7 @@ function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<
   const run = quizRunSchema.safeParse(state.quizRun).data
   const finalQuestion = Boolean(run && run.number === run.options.length)
 
-  async function interact(action: 'hint' | 'answer' | 'reveal') {
+  async function interact(action: 'hint' | 'answer' | 'reveal' | 'skip') {
     if (!onAction || (action === 'answer' && (!hasAnswer || alreadySubmitted)) || pending || finished) return
     setError('')
     setPending(action)
@@ -405,9 +417,9 @@ function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<
               return (
                 <label className={`lw-option ${selected ? 'lw-selected' : ''} ${showCorrect ? 'lw-option-correct' : ''}`} key={`${index}-${option}`}>
                   <input type="radio" name={questionId} checked={selected} disabled={finished || !!pending}
-                    onChange={() => onPatch({ choice: index })} />
+                    onChange={() => onPatch({ type: 'set', values: { choice: index } })} />
                   <span className="lw-option-letter">{showCorrect ? <Check size={15} /> : String.fromCharCode(65 + index)}</span>
-                  {option}
+                  <span className="lw-option-text">{option}</span>
                 </label>
               )
             })}
@@ -415,7 +427,11 @@ function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<
         ) : (
           <textarea className="lw-note-input" aria-labelledby={questionId} value={finished ? textValue(state.writtenAnswer, draft) : draft} disabled={finished || !!pending}
             placeholder="Write your answer…" maxLength={2_000}
-            onChange={event => setDraft(event.target.value)} onBlur={() => onPatch({ draft })} />
+            onChange={event => setEditedDraft(event.target.value)} onBlur={() => {
+              if (editedDraft === undefined) return
+              onPatch({ type: 'set', values: { draft: editedDraft } })
+              setEditedDraft(undefined)
+            }} />
         )}
         {typeof state.hint === 'string' && <p className="lw-feedback lw-hint" role="status"><Lightbulb size={16} /> {state.hint}</p>}
         {feedback && <p className={`lw-feedback ${finished && correct ? 'lw-success' : finished ? 'lw-hint' : 'lw-wrong'}`} role="status">{feedback}</p>}
@@ -427,7 +443,8 @@ function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<
               <Lightbulb size={15} /> {hintCount ? 'Another hint' : 'Get a hint'}
             </button>
           )}
-          {!finished && attempts > 0 && onAction && <button type="button" className="lw-link-button" disabled={!!pending} onClick={() => void interact('reveal')}>Reveal answer</button>}
+          {!finished && onAction && <button type="button" className="lw-link-button" disabled={!!pending} onClick={() => void interact('reveal')}>Reveal answer</button>}
+          {!finished && onAction && <button type="button" className="lw-link-button" disabled={!!pending} onClick={() => void interact('skip')}>Skip question</button>}
           {finished && !summary && (finalQuestion ? loadSummary : onAction) && <button type="button" className="lw-primary" disabled={!!pending} onClick={() => void advance()}>
             {finalQuestion ? pending === 'next' ? 'Loading results…' : 'View quiz results' : pending === 'next' ? 'Loading next question…' : 'Next question'} <ArrowRight size={16} />
           </button>}
@@ -442,6 +459,7 @@ function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<
           <div><dt>Partially correct</dt><dd>{summary.partial}</dd></div>
           <div><dt>Incorrect</dt><dd>{summary.incorrect}</dd></div>
           <div><dt>Answer revealed</dt><dd>{summary.revealed}</dd></div>
+          <div><dt>Skipped</dt><dd>{summary.skipped}</dd></div>
         </dl>
         {summary.strengths.length > 0 && <p><strong>Strengths</strong> {summary.strengths.join(', ')}</p>}
         {summary.review.length > 0 && <p><strong>Review</strong> {summary.review.join(', ')}</p>}
@@ -522,14 +540,16 @@ function Plot({
 function Slider({ label, unit, value, min, max, step = 1, onChange, onCommit }: {
   label: string; unit: string; value: number; min: number; max: number; step?: number
   onChange: (value: number) => void
-  onCommit: () => void
+  onCommit: (value: number) => void
 }) {
   return (
     <label className="lw-slider">
       <span className="lw-row"><strong>{label}</strong><span>{displayNumber(value)}{unit && ` ${unit}`}</span></span>
       <input type="range" min={min} max={max} step={step} value={value}
         onChange={event => onChange(event.target.valueAsNumber)}
-        onPointerUp={onCommit} onKeyUp={onCommit} onBlur={onCommit}
+        onPointerUp={event => onCommit(event.currentTarget.valueAsNumber)}
+        onKeyUp={event => onCommit(event.currentTarget.valueAsNumber)}
+        onBlur={event => onCommit(event.currentTarget.valueAsNumber)}
         aria-valuetext={`${displayNumber(value)} ${unit}`} />
     </label>
   )
@@ -586,9 +606,11 @@ function calculateSimulation(kind: ArtifactData<'simulation'>['kind'], values: R
 
 function Simulation({ data, state, onPatch, onAction }: InteractiveProps<'simulation'>) {
   const parameters = controls[data.kind]
-  const [values, setValues] = useState<Record<string, number>>(() => Object.fromEntries(parameters.map(parameter => [
-    parameter.id, Math.max(parameter.min, Math.min(parameter.max, numeric(recordValue(state.parameters)[parameter.id], parameter.initial))),
-  ])))
+  const [preview, setPreview] = useState<{ id: string; value: number }>()
+  const values = Object.fromEntries(parameters.map(parameter => [
+    parameter.id, preview?.id === parameter.id ? preview.value
+      : Math.max(parameter.min, Math.min(parameter.max, numeric(recordValue(state.parameters)[parameter.id], parameter.initial))),
+  ]))
   const initial = Object.fromEntries(parameters.map(parameter => [parameter.id, parameter.initial]))
   const { xLabel, yLabel, points, readout, marker } = calculateSimulation(data.kind, values)
   const changed = parameters.some(parameter => values[parameter.id] !== parameter.initial)
@@ -601,8 +623,12 @@ function Simulation({ data, state, onPatch, onAction }: InteractiveProps<'simula
       <p className="lw-feedback lw-hint">{readout}</p>
       {parameters.map(parameter => (
         <Slider key={parameter.id} {...parameter} value={values[parameter.id]}
-          onChange={value => setValues(current => ({ ...current, [parameter.id]: value }))}
-          onCommit={() => onPatch({ parameters: values })} />
+          onChange={value => setPreview({ id: parameter.id, value })}
+          onCommit={value => {
+            if (preview?.id !== parameter.id) return
+            onPatch({ type: 'simulation-parameter', id: parameter.id, value })
+            setPreview(undefined)
+          }} />
       ))}
       {onAction && <button type="button" className="lw-secondary" onClick={() => void onAction({
         type: 'discuss', topic: `Explain what happens in the “${data.title}” simulation with ${parameters.map(parameter => `${parameter.label.toLowerCase()} ${values[parameter.id]} ${parameter.unit}`).join(', ')}. ${readout}`,
@@ -612,7 +638,8 @@ function Simulation({ data, state, onPatch, onAction }: InteractiveProps<'simula
 }
 
 function Graph({ data, state, onPatch }: InteractiveProps<'graph'>) {
-  const [position, setPosition] = useState(Math.max(0, Math.min(data.points.length - 1, Math.trunc(numeric(state.point)))))
+  const [preview, setPreview] = useState<number>()
+  const position = preview ?? Math.max(0, Math.min(data.points.length - 1, Math.trunc(numeric(state.point))))
   const point = data.points[position]
 
   return (
@@ -620,7 +647,11 @@ function Graph({ data, state, onPatch }: InteractiveProps<'graph'>) {
       {data.description && <p className="lw-description">{data.description}</p>}
       <Plot points={data.points} xLabel={data.xLabel} yLabel={data.yLabel} selected={position} />
       <Slider label="Explore data points" unit="" value={position + 1} min={1} max={data.points.length}
-        onChange={value => setPosition(value - 1)} onCommit={() => onPatch({ point: position })} />
+        onChange={value => setPreview(value - 1)} onCommit={value => {
+          if (preview === undefined) return
+          onPatch({ type: 'set', values: { point: value - 1 } })
+          setPreview(undefined)
+        }} />
       <p className="lw-feedback lw-hint">{data.xLabel} · {displayNumber(point.x)} &nbsp; {data.yLabel} · {displayNumber(point.y)}</p>
     </>
   )
@@ -630,7 +661,7 @@ function ConceptMap({ data, state, onPatch, onAction }: InteractiveProps<'concep
   const selected = data.nodes.find(node => node.id === state.concept) ?? data.nodes[0]
   const linked = data.edges.filter(edge => edge.from === selected.id || edge.to === selected.id)
   const nodesById = new Map(data.nodes.map(node => [node.id, node]))
-  const select = (id: string) => onPatch({ concept: id })
+  const select = (id: string) => onPatch({ type: 'set', values: { concept: id } })
 
   return (
     <>
@@ -715,7 +746,7 @@ function Note({ data, state, onPatch, onAction }: {
       <textarea className="lw-note-input" aria-label="Study note" rows={12} value={draft} maxLength={30_000}
         placeholder="Take notes here…" onChange={event => setDraft(event.target.value)} />
       <div className="lw-action-wrap">
-        <button type="button" className="lw-primary" onClick={() => onPatch({ text: draft })} disabled={draft === stored}><Check size={16} /> Save note</button>
+        <button type="button" className="lw-primary" onClick={() => onPatch({ type: 'set', values: { text: draft } })} disabled={draft === stored}><Check size={16} /> Save note</button>
         <button type="button" className="lw-secondary" onClick={() => download('study-note.md', `# ${data.title}\n\n${draft}\n`)}><Download size={15} /> Export</button>
         {onAction && <button type="button" className="lw-secondary" disabled={!draft.trim()} onClick={() => void onAction({
           type: 'flashcards', topic: `Generate flashcards from this study note:\n\n${draft.slice(0, 8000)}`,
