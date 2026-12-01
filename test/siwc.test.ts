@@ -452,6 +452,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
 
   const again = await request('/siwc/start', { method: 'POST', body: { connectionId: status.connection.id } });
   const reauth = new URL((await again.json()).authorizationUrl);
+  authorization = reauth;
   assert.equal(reauth.searchParams.get('client_id'), clientId);
   assert.equal(reauth.searchParams.get('ext_agent_host_id'), hostId);
   assert.equal(reauth.searchParams.get('agent_name_hint'), null);
