@@ -323,4 +323,6 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   expect(approvals).toEqual([{ connectionId, approved: true }]);
   expect(requests.map(payload => payload.chatgptConnectionId)).toEqual([connectionId, connectionId]);
   expect(requests.map(payload => payload.provider.reasoningEffort)).toEqual(['xhigh', undefined]);
+  // Sending also refreshes the workspace. Drain intercepted requests before the page closes.
+  await page.unrouteAll({ behavior: 'wait' });
 });
