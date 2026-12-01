@@ -30,6 +30,31 @@ async function sessionDetail(page) {
 test.beforeEach(async ({ page, baseURL }) => {
   // Block outbound browser traffic. The real API also runs with only the loopback fixture provider.
   await page.context().route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
+  const guest = await page.request.post('/api/auth/guest', { headers: { origin: baseURL }, data: {} });
+  expect(guest.status()).toBe(201);
+});
+
+test('the signed-out workspace can be opened as a guest, claimed, and opened again by signing in', async ({ page }) => {
+  await page.context().clearCookies();
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Sign in to Study AI' })).toBeVisible();
+  expect((await page.context().cookies()).some(cookie => cookie.name === 'study_session')).toBe(false);
+  await button(page, 'Continue as guest').click();
+  await expect(button(page, 'Settings')).toBeEnabled();
+  await page.getByRole('button', { name: /Guest learner/ }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  const email = `learner-${randomUUID()}@example.test`;
+  const password = 'ordinary fixture password';
+  await settings.getByLabel('Name', { exact: true }).fill('Browser learner');
+  await settings.getByLabel('Email').fill(email);
+  await settings.getByLabel('Password').fill(password);
+  await button(settings, 'Create account').click();
+  await button(settings, 'Sign out').click();
+  await expect(page.getByRole('heading', { name: 'Sign in to Study AI' })).toBeVisible();
+  await page.getByLabel('Email').fill(email);
+  await page.getByLabel('Password').fill(password);
+  await button(page, 'Sign in').click();
+  await expect(page.getByRole('button', { name: /Browser learner/ })).toBeEnabled();
 });
 
 test('mobile composer waits for the workspace, restores a draft, and can send it', async ({ page }) => {

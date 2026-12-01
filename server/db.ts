@@ -1,5 +1,7 @@
 import pg from 'pg';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
@@ -11,10 +13,15 @@ pool.on('error', (error) => console.error('Database connection error', error.mes
 
 export type Database = pg.Pool | pg.PoolClient;
 
-export async function transaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+export async function transaction<T>(
+  work: (client: pg.PoolClient) => Promise<T>,
+  { storage = false } = {},
+): Promise<T> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Match the statement triggers and take the lock before product row locks.
+    if (storage) await client.query('SELECT pg_advisory_xact_lock(78520932)');
     const result = await work(client);
     await client.query('COMMIT');
     return result;
@@ -26,12 +33,39 @@ export async function transaction<T>(work: (client: pg.PoolClient) => Promise<T>
   }
 }
 
+export function storageTransaction<T>(work: (client: pg.PoolClient) => Promise<T>) {
+  return transaction(work, { storage: true });
+}
+
 export async function migrate() {
   const schema = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
-  await transaction(async (client) => {
-    await client.query('SELECT pg_advisory_xact_lock(78520930)');
-    await client.query(schema);
-  });
+  const revision = createHash('sha256').update(schema).digest('hex');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await transaction(async (client) => {
+        await client.query("SET LOCAL lock_timeout = '3s'");
+        await client.query("SET LOCAL statement_timeout = '5min'");
+        await client.query('SELECT pg_advisory_xact_lock(78520930)');
+        const { rows: [metadata] } = await client.query<{ present: boolean }>(`
+          SELECT to_regclass(quote_ident(current_schema()) || '.study_ai_schema_revision') IS NOT NULL AS present`);
+        if (metadata.present) {
+          const current = await client.query('SELECT 1 FROM study_ai_schema_revision WHERE revision=$1', [revision]);
+          if (current.rowCount) return;
+        }
+        await client.query('SELECT pg_advisory_xact_lock(78520932)');
+        await client.query(schema);
+        await client.query(`CREATE TABLE IF NOT EXISTS study_ai_schema_revision (
+          singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), revision text NOT NULL)`);
+        await client.query(`INSERT INTO study_ai_schema_revision(revision) VALUES($1)
+          ON CONFLICT (singleton) DO UPDATE SET revision=excluded.revision`, [revision]);
+      });
+      return;
+    } catch (error) {
+      if (attempt >= 4 || !(error instanceof Error) || !('code' in error)
+        || (error.code !== '55P03' && error.code !== '40P01')) throw error;
+      await delay(250 * (attempt + 1));
+    }
+  }
 }
 
 export const projectFields = 'id,title,color,created_at AS "createdAt"';

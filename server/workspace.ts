@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { credentialSourceSchema, modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol.js';
-import { cookieOptions, type Account, viewAccount, workspaceAccount } from './auth.js';
-import { artifactFields, knowledgeFields, materialFields, messageFields, noteFields, pool, projectFields, reviewFields, sessionFields, transaction } from './db.js';
+import { cookieOptions, existingAccount, guestWorkspacesEnabled, type Account, viewAccount } from './auth.js';
+import { artifactFields, knowledgeFields, materialFields, messageFields, noteFields, pool, projectFields, reviewFields, sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, optionalId, ownedProject, ownedSession, title, uuid } from './http.js';
 import { publicArtifact, type Artifact } from './learning.js';
 import { getAccountProviderCatalog } from './providers.js';
@@ -69,7 +69,11 @@ async function snapshot(user: Account, search?: string, includeArchived = false)
 export const workspaceEntry = Router();
 workspaceEntry.get('/workspace', async (req, res) => {
   const filter = z.object({ q: z.string().max(160).optional(), archived: z.literal('true').optional() }).parse(req.query);
-  const user = await workspaceAccount(req, res);
+  const user = await existingAccount(req);
+  if (!user) {
+    throw new HttpError(401, 'Sign in or create an account to open a workspace.',
+      guestWorkspacesEnabled() ? 'workspace_guest_available' : 'workspace_signed_out');
+  }
   res.json(await snapshot(user, filter.q, filter.archived === 'true'));
 });
 
@@ -172,7 +176,7 @@ workspaceRoutes.patch('/sessions/:id', async (req, res) => {
   const id = uuid.parse(req.params.id);
   const payload = z.object({ title: title.optional(), mode: modeSchema.optional(), projectId: optionalId, archived: z.boolean().optional() }).parse(req.body);
   await ownedProject(payload.projectId, user.id);
-  const session = await transaction(async db => {
+  const session = await storageTransaction(async db => {
     const { rows: [updated] } = await db.query(
       `UPDATE study_sessions SET title=COALESCE($3,title),mode=COALESCE($4,mode),archived=COALESCE($5,archived),
         project_id=CASE WHEN $6 THEN $7::uuid ELSE project_id END,updated_at=now()
@@ -191,7 +195,7 @@ workspaceRoutes.patch('/sessions/:id', async (req, res) => {
 
 workspaceRoutes.delete('/sessions/:id', async (req, res) => {
   const args = [uuid.parse(req.params.id), accountFrom(res).id];
-  await transaction(async db => {
+  await storageTransaction(async db => {
     const { rows: [session] } = await db.query<{ project_id: string | null }>(
       'SELECT project_id FROM study_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE', args,
     );

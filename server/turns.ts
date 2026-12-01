@@ -1,4 +1,4 @@
-import { type Database, artifactFields, messageFields, pool, transaction } from './db.js';
+import { type Database, artifactFields, messageFields, pool, storageTransaction } from './db.js';
 import { HttpError, ownedSession } from './http.js';
 import { publicArtifact, type Artifact } from './learning.js';
 
@@ -21,7 +21,7 @@ async function lockSession(db: Database, sessionId: string, userId: string) {
 }
 
 export async function beginTurn(sessionId: string, userId: string, token: string, request?: TurnRequest) {
-  return transaction(async db => {
+  return storageTransaction(async db => {
     await lockSession(db, sessionId, userId);
     if (request) {
       const { rows: [prior] } = await db.query<{ request_hash: string | null; cancelled: boolean; result: TurnResult | null }>(
@@ -87,7 +87,7 @@ export function monitorTurn(sessionId: string, requestId: string, token: string,
 }
 
 export async function cancelTurn(sessionId: string, userId: string, requestId: string) {
-  const token = await transaction(async db => {
+  const token = await storageTransaction(async db => {
     await lockSession(db, sessionId, userId);
     const { rows: [turn] } = await db.query<{ attempt_id: string | null }>(`
       INSERT INTO conversation_turns(session_id,request_id,cancelled) VALUES($1,$2,true)

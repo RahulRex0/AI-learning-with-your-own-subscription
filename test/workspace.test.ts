@@ -195,6 +195,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       WEB_PORT: '5173',
       TRUST_PROXY_HOPS: '0',
       SECURE_COOKIES: 'false',
+      STUDY_ALLOW_GUESTS: 'true',
       STUDY_TRUSTED_LOCAL_INFERENCE: 'true',
       STUDY_CONTEXT_WINDOW_TOKENS: '16384',
       OLLAMA_BASE_URL: 'http://127.0.0.1:' + upstream.port,
@@ -241,6 +242,15 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     }
     const learner = client();
     const outsider = client();
+    const anonymous = await learner.request('/workspace');
+    assert.equal(anonymous.status, 401);
+    assert.deepEqual(anonymous.headers.getSetCookie(), []);
+    assert.equal((await anonymous.json()).code, 'workspace_guest_available');
+    assert.equal((await learner.request('/auth/guest', 'POST', {}, 'https://outside.example')).status, 403);
+    assert.equal((await fetch(url + '/api/auth/guest', { method: 'POST' })).status, 403);
+    assert.equal((await admin.query(`SELECT count(*)::int AS count FROM ${schema}.users`)).rows[0].count, 0);
+    await learner.json('/auth/guest', 201, 'POST', {});
+    await outsider.json('/auth/guest', 201, 'POST', {});
     const initial = await learner.json('/workspace');
     const stranger = await outsider.json('/workspace');
     assert.ok(initial.user.isGuest);
@@ -580,7 +590,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal((await learner.json('/export')).evidence.length, beforeTemporary);
 
     const retryLearner = client();
-    await retryLearner.json('/workspace');
+    await retryLearner.json('/auth/guest', 201, 'POST', {});
     const clientSessionId = randomUUID();
     const createdSessions = await Promise.all(Array.from({ length: 6 }, () => retryLearner.request('/sessions', 'POST', { clientSessionId })));
     assert.deepEqual(createdSessions.map(response => response.status).sort(), [200, 200, 200, 200, 200, 201]);

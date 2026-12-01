@@ -2,11 +2,13 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
-import { pool, transaction, type Database } from './db.js';
+import { pool, storageTransaction, type Database } from './db.js';
+import { HttpError } from './http.js';
 
 const scryptAsync = promisify(scrypt);
 const cookieName = 'study_session';
 const days = 30;
+const maxLoginSessions = 10;
 const credentials = z.object({
   email: z.string().trim().email().max(254).transform((email) => email.toLowerCase()),
   password: z.string().min(10).max(200),
@@ -39,8 +41,12 @@ export const cookieOptions = {
 
 async function newLogin(db: Database, accountId: string, oldToken: string | null = null) {
   const token = randomBytes(32).toString('hex');
-  await db.query('INSERT INTO login_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now() + interval \'30 days\')', [digest(token), accountId]);
   if (oldToken) await db.query('DELETE FROM login_sessions WHERE token_hash=$1', [digest(oldToken)]);
+  await db.query(`DELETE FROM login_sessions WHERE token_hash IN (
+    SELECT token_hash FROM login_sessions WHERE user_id=$1
+    ORDER BY expires_at DESC, token_hash OFFSET $2
+  ) OR (user_id=$1 AND expires_at<=now())`, [accountId, maxLoginSessions - 1]);
+  await db.query("INSERT INTO login_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now() + interval '30 days')", [digest(token), accountId]);
   return token;
 }
 
@@ -72,16 +78,25 @@ export function viewAccount(account: Account) {
   return { id: account.id, email: account.email, name: account.name, isGuest: account.email === null };
 }
 
-export async function workspaceAccount(req: Request, res: Response) {
+export function guestWorkspacesEnabled() {
+  return process.env.STUDY_ALLOW_GUESTS === 'true';
+}
+
+export async function createGuest(req: Request, res: Response) {
+  if (!req.get('origin')) throw new HttpError(403, 'Open the Study AI workspace to continue as a guest.');
   const existing = await existingAccount(req);
-  if (existing) return existing;
-  const result = await transaction(async (db) => {
+  if (existing) {
+    res.json(viewAccount(existing));
+    return;
+  }
+  if (!guestWorkspacesEnabled()) throw new HttpError(403, 'Sign in or create an account to open a workspace.');
+  const result = await storageTransaction(async (db) => {
     const { rows: [account] } = await db.query<Account>('INSERT INTO users DEFAULT VALUES RETURNING id,email,name,settings');
     const token = await newLogin(db, account.id);
     return { account, token };
   });
   cookie(res, result.token);
-  return result.account;
+  res.status(201).json(viewAccount(result.account));
 }
 
 async function hashPassword(password: string, salt = randomBytes(24).toString('hex')) {
@@ -93,7 +108,7 @@ export async function register(req: Request, res: Response) {
   const { email, password, name } = credentials.parse(req.body);
   const passwordHash = await hashPassword(password);
   const guest = await existingAccount(req);
-  const { account, token } = await transaction(async (db) => {
+  const { account, token } = await storageTransaction(async (db) => {
     const userName = name ?? email.split('@')[0].slice(0, 60);
     const values = [email, userName, passwordHash];
     const { rows: [claimed] } = guest?.email === null
@@ -130,7 +145,7 @@ export async function login(req: Request, res: Response) {
     res.status(401).json({ error: 'The email or password is incorrect.' });
     return;
   }
-  const token = await transaction((db) => newLogin(db, account.id, tokenFrom(req)));
+  const token = await storageTransaction((db) => newLogin(db, account.id, tokenFrom(req)));
   cookie(res, token);
   res.json(viewAccount(account));
 }
