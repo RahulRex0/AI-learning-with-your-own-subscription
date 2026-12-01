@@ -24,7 +24,7 @@ The ChatGPT plan connection requires a native installation with both processes b
 2. Keep the database and any inference or search services on private networks. Configure the proxy to restrict public traffic, allow 7 MB request bodies for study-material uploads, and allow streamed responses to pass without buffering.
 3. Configure strong application and database credentials through an environment secret store. Configure provider credentials only for usage you intend to sponsor and set spending limits at the provider.
 4. Set up PostgreSQL backups, restore verification, and monitoring. Allow for outbound network access to the specific providers you enable.
-5. Make the corresponding source available to users of your own hosted AGPL deployment. Publish the repository or source archive matching the deployed version and expose its link to users.
+5. Include the [MIT license and copyright notice](../LICENSE) when distributing the application.
 
 For example, with a reverse proxy on the same Docker host:
 

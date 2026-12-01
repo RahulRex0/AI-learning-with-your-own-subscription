@@ -1,6 +1,8 @@
-# Study AI
+# Ai-learning with your own subscription
 
-A study workspace for tutoring, flashcard review, learning roadmaps, and adaptive quizzes. Study AI uses Next.js, React, and TypeScript, with an Express API and PostgreSQL for accounts and learning data.
+**Use your own ChatGPT subscription to power your AI study workspace.** Connect an eligible plan on your local install and turn a learning goal into guided lessons, flashcards, quizzes, or a study roadmap. [Connect your ChatGPT plan](#chatgpt-plan-usage)
+
+Study AI uses Next.js, React, and TypeScript, with an Express API and PostgreSQL for accounts and learning data.
 
 ![The Study AI workspace](docs/workspace.png)
 
@@ -126,4 +128,4 @@ The app listens on [http://127.0.0.1:5173](http://127.0.0.1:5173) by default. Se
 - See [contributing](CONTRIBUTING.md) for build and test commands.
 - Follow the [security reporting guidance](SECURITY.md) when reporting a vulnerability.
 
-Study AI is licensed under [AGPL-3.0-only](LICENSE). Third-party libraries, fonts, and inference models retain their own licenses and usage terms.
+Study AI is licensed under the [MIT License](LICENSE). Third-party libraries, fonts, and inference models retain their own licenses and usage terms.
