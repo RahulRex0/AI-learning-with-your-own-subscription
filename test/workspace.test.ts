@@ -582,8 +582,8 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const retryLearner = client();
     await retryLearner.json('/workspace');
     const clientSessionId = randomUUID();
-    const createdSessions = await Promise.all(Array.from({ length: 2 }, () => retryLearner.request('/sessions', 'POST', { clientSessionId })));
-    assert.deepEqual(createdSessions.map(response => response.status).sort(), [200, 201]);
+    const createdSessions = await Promise.all(Array.from({ length: 6 }, () => retryLearner.request('/sessions', 'POST', { clientSessionId })));
+    assert.deepEqual(createdSessions.map(response => response.status).sort(), [200, 200, 200, 200, 200, 201]);
     for (const response of createdSessions) assert.equal((await response.json()).id, clientSessionId);
     await outsider.json('/sessions', 409, 'POST', { clientSessionId });
 

@@ -141,8 +141,9 @@ workspaceRoutes.post('/sessions', async (req, res) => {
   const project = payload.projectId === undefined ? parent?.projectId : payload.projectId;
   await ownedProject(project, user.id);
   const { rows: [session] } = await pool.query(
+    // The primary key and the composite ownership key can both detect a concurrent retry.
     `INSERT INTO study_sessions(user_id,project_id,parent_session_id,title,mode,temporary,id)
-      VALUES($1,$2,$3,$4,$5,$6,COALESCE($7::uuid,gen_random_uuid())) ON CONFLICT (id) DO NOTHING RETURNING ${sessionFields}`,
+      VALUES($1,$2,$3,$4,$5,$6,COALESCE($7::uuid,gen_random_uuid())) ON CONFLICT DO NOTHING RETURNING ${sessionFields}`,
     [user.id, project ?? null, parent?.id ?? null, payload.title ?? 'Untitled session', payload.mode, payload.temporary || parent?.temporary || false, payload.clientSessionId],
   );
   if (!session) {
