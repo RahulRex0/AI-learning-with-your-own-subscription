@@ -127,8 +127,8 @@ async function requestGrant(fields: Record<string, string>, signal?: AbortSignal
   return grantSchema.parse(data);
 }
 
-export async function exchangeCode(clientId: string, code: string, verifier: string, redirectUri: string) {
-  return requestGrant({ grant_type: 'authorization_code', client_id: clientId, code, code_verifier: verifier, redirect_uri: redirectUri });
+export async function exchangeCode(clientId: string, code: string, verifier: string, redirectUri: string, signal?: AbortSignal) {
+  return requestGrant({ grant_type: 'authorization_code', client_id: clientId, code, code_verifier: verifier, redirect_uri: redirectUri }, signal);
 }
 
 export async function refreshGrant(clientId: string, refreshToken: string, signal?: AbortSignal) {
@@ -203,7 +203,9 @@ export async function discoverPlanModels(accessToken: string, signal?: AbortSign
   return [...unique.values()].slice(0, 150);
 }
 
-async function revokeOnce(clientId: string, refreshToken: string) {
+type RevocableTokenType = 'refresh_token' | 'access_token';
+
+async function revokeOnce(clientId: string, token: string, tokenType: RevocableTokenType) {
   const meta = await fetch(issuer + '/.well-known/openid-configuration', { redirect: 'error', signal: AbortSignal.timeout(4500) });
   if (!meta.ok) return false;
   const { revocation_endpoint } = z.object({ revocation_endpoint: z.url() }).parse(await meta.json());
@@ -212,14 +214,14 @@ async function revokeOnce(clientId: string, refreshToken: string) {
   const response = await fetch(endpoint, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4500),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ token: refreshToken, token_type_hint: 'refresh_token', client_id: clientId }),
+    body: new URLSearchParams({ token, token_type_hint: tokenType, client_id: clientId }),
   });
   await response.body?.cancel().catch(() => undefined);
   return response.status === 200;
 }
 
-export async function revokeGrant(clientId: string, refreshToken: string) {
-  if (await revokeOnce(clientId, refreshToken).catch(() => false)) return true;
+export async function revokeGrant(clientId: string, token: string, tokenType: RevocableTokenType = 'refresh_token') {
+  if (await revokeOnce(clientId, token, tokenType).catch(() => false)) return true;
   await new Promise(resolve => setTimeout(resolve, 250));
-  return revokeOnce(clientId, refreshToken).catch(() => false);
+  return revokeOnce(clientId, token, tokenType).catch(() => false);
 }

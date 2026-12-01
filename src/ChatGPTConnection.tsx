@@ -10,6 +10,7 @@ interface Connection {
   planEnabled?: boolean
   needsSignIn?: boolean
   contextApproved?: boolean
+  revocationPending?: boolean
   models: { id: string; name: string }[]
 }
 
@@ -103,10 +104,13 @@ export function ChatGPTConnection({ onChanged, userId }: {
     setBusy(true)
     setError('')
     try {
-      await api(path, method, body)
+      const result = await api<{ revoked?: boolean } | undefined>(path, method, body)
       const next = await api<PlanStatus>('/siwc')
       setStatus(next)
       await changed.current(path === '/siwc/select' && !next.connection?.needsSignIn ? next.connection?.models[0]?.id : undefined)
+      if (result?.revoked === false) {
+        setError('Study AI disabled this connection locally, but ChatGPT did not confirm revocation. Retry, or revoke Study AI access in ChatGPT settings.')
+      }
     } catch (cause) {
       setError((cause as Error).message)
     } finally {
@@ -118,6 +122,7 @@ export function ChatGPTConnection({ onChanged, userId }: {
   if (!status && !error) return null
   const connection = status?.connection
   const connected = connection?.planEnabled && !connection.needsSignIn
+  const revocationPending = connection?.revocationPending === true
   const switching = busy || checking
 
   return <section className="plan-settings" aria-label="ChatGPT plan">
@@ -126,17 +131,19 @@ export function ChatGPTConnection({ onChanged, userId }: {
     {status && (status.connections?.length ?? 0) > 1 && <label className="plan-account-picker">Saved account
       <select aria-label="Saved ChatGPT account" disabled={switching} value={connection?.id ?? ''} onChange={event => void update('/siwc/select', 'POST', { connectionId: event.target.value })}>
         {!connection && <option value="" disabled>Choose an account</option>}
-        {status.connections?.map(account => <option key={account.id} value={account.id}>{account.email ?? account.name ?? 'ChatGPT account'}</option>)}
+        {status.connections?.map(account => <option key={account.id} value={account.id}>{account.email ?? account.name ?? 'ChatGPT account'}{account.revocationPending ? ' (disconnect pending)' : ''}</option>)}
       </select>
     </label>}
     {connected && <p className="field-help">Connected as {connection.email ?? connection.name ?? 'ChatGPT account'}.</p>}
+    {revocationPending && <p className="field-help">Study AI cannot use this connection. ChatGPT has not confirmed revocation; retry below or revoke Study AI access in ChatGPT settings.</p>}
     {connected && <p className="field-help" aria-live="polite">{connection.contextApproved
       ? 'Study requests are allowed for this connection. Select and save a ChatGPT model below to use it.'
       : 'Approve study requests to use this connection in conversations.'}</p>}
     <div className="plan-actions">
-      {status?.available && !connected && <button type="button" className="button chatgpt-continue" data-oai-siwc-button="" disabled={switching} onClick={() => void connect()}>
+      {status?.available && !connected && !revocationPending && <button type="button" className="button chatgpt-continue" data-oai-siwc-button="" disabled={switching} onClick={() => void connect()}>
         Continue with ChatGPT
       </button>}
+      {status?.available && revocationPending && <button className="button" type="button" disabled={switching} onClick={() => void update('/siwc', 'DELETE')}>Retry disconnect</button>}
       {status?.available && connected && <>
         {connection.contextApproved
           ? <button className="button" type="button" disabled={switching} onClick={() => void update('/siwc/approval', 'POST', { connectionId: connection.id, approved: false })}>Pause study requests</button>

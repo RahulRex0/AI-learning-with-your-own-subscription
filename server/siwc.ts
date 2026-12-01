@@ -14,6 +14,7 @@ const profileSchema = z.object({
   subject: z.string().min(1).max(1024), email: z.string().max(254).optional(), name: z.string().max(140).optional(),
   credentials: planCredentialsSchema.optional(),
   contextApprovedAt: z.number().int().positive().optional(),
+  revocationPendingAt: z.number().int().positive().optional(),
 });
 type Profile = z.infer<typeof profileSchema>;
 type Connection = {
@@ -77,18 +78,19 @@ function modelsFor(row: Connection) {
   return parsed.success ? parsed.data : [];
 }
 
-function planStatus({ credentials }: Profile) {
-  const needsSignIn = !credentials || (!credentials.refreshToken && credentials.expiresAt <= Date.now());
+function planStatus({ credentials, revocationPendingAt }: Profile) {
+  const needsSignIn = revocationPendingAt !== undefined || !credentials || (!credentials.refreshToken && credentials.expiresAt <= Date.now());
   return { needsSignIn, planEnabled: !needsSignIn && hasPlanAccess(credentials) };
 }
 
 function summary(row: Connection) {
   const profile = openSiwcProfile(row);
-  const { email, name, contextApprovedAt } = profile;
+  const { email, name, contextApprovedAt, revocationPendingAt } = profile;
   const { needsSignIn, planEnabled } = planStatus(profile);
   return {
     id: row.id, email, name, models: planEnabled ? modelsFor(row) : [], needsSignIn, planEnabled,
     contextApproved: planEnabled && contextApprovedAt !== undefined,
+    revocationPending: revocationPendingAt !== undefined,
   };
 }
 
@@ -134,6 +136,9 @@ export async function siwcAccess(userId: string, model?: string, signal?: AbortS
     if (expectedConnectionId && row?.id !== expectedConnectionId) throw new HttpError(409, activeAccountChanged);
     if (!row) return { error: 'Connect your ChatGPT account in Settings first.' } as const;
     const profile = openSiwcProfile(row);
+    if (profile.revocationPendingAt !== undefined) {
+      return { error: 'This ChatGPT disconnect is awaiting provider revocation. Retry it in Settings.' } as const;
+    }
     const { credentials } = profile;
     if (!credentials) return { error: 'Reconnect your ChatGPT account in Settings.' } as const;
     if (!hasPlanAccess(credentials)) return { error: 'Authorize Study AI to use your ChatGPT plan in Settings.' } as const;
@@ -188,6 +193,42 @@ export async function refreshSiwcModels(userId: string) {
 
 async function accountLock(db: Database, userId: string) {
   await db.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', ['study-ai-siwc:' + userId]);
+}
+
+async function revocationResult(row: Connection) {
+  const profile = openSiwcProfile(row);
+  const refreshToken = profile.credentials?.refreshToken;
+  const revocableToken = refreshToken ?? profile.credentials?.accessToken;
+  const confirmed = !revocableToken || await revokeGrant(row.client_id, revocableToken, refreshToken ? 'refresh_token' : 'access_token');
+  return {
+    confirmed,
+    profile: {
+      ...profile,
+      credentials: confirmed ? undefined : profile.credentials,
+      contextApprovedAt: undefined,
+      revocationPendingAt: confirmed ? undefined : profile.revocationPendingAt ?? Date.now(),
+    },
+  };
+}
+
+async function revokeConnection(db: Database, row: Connection) {
+  const outcome = await revocationResult(row);
+  await encryptAndSave(db, row, outcome.profile, []);
+  return outcome.confirmed;
+}
+
+export async function deleteAccountAfterSiwcRevocation(userId: string) {
+  pending.get(userId)?.();
+  return transaction(async db => {
+    await accountLock(db, userId);
+    const { rows } = await db.query<Connection>(
+      `SELECT ${columns} FROM siwc_connections WHERE user_id=$1 ORDER BY created_at FOR UPDATE`, [userId]);
+    const outcomes = await Promise.all(rows.map(async row => ({ row, ...await revocationResult(row) })));
+    for (const { row, profile } of outcomes) await encryptAndSave(db, row, profile, []);
+    if (outcomes.some(({ confirmed }) => !confirmed)) return false;
+    await db.query('DELETE FROM users WHERE id=$1', [userId]);
+    return true;
+  });
 }
 
 async function saveAuthorization(userId: string, clientId: string, profile: Profile, models: unknown, stillActive: () => boolean) {
@@ -249,10 +290,12 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
   let used = false;
   let redirectUri = '';
   let timer: NodeJS.Timeout | undefined;
+  const exchange = new AbortController();
   const attempt = newOAuthAttempt();
   const cancel = () => {
     if (pending.get(userId) === cancel) pending.delete(userId);
     if (timer) clearTimeout(timer);
+    exchange.abort();
     server.close();
   };
   const stillActive = () => pending.get(userId) === cancel;
@@ -294,7 +337,7 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
         throw new HttpError(422, 'ChatGPT did not complete this registration.');
       }
       exchangeClientId = client.data;
-      const grant = await exchangeCode(client.data, code, attempt.verifier, redirectUri);
+      const grant = await exchangeCode(client.data, code, attempt.verifier, redirectUri, exchange.signal);
       if (!grant.id_token) throw new HttpError(422, 'ChatGPT did not provide a verified account identity.');
       const identity = await verifiedIdentity(grant.id_token, client.data, attempt.nonce);
       const credentials = credentialsFromGrant(grant);
@@ -321,11 +364,18 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
 
   try {
     const hostId = await installationHostId();
-    const row = selection.newConnection ? undefined : selection.connectionId
-      ? (await pool.query<Connection>(`SELECT ${columns} FROM siwc_connections WHERE id=$1 AND user_id=$2`, [selection.connectionId, userId])).rows[0]
-      : await activeConnection(pool, userId);
+    const { rows: savedConnections } = await pool.query<Connection>(
+      `SELECT ${columns} FROM siwc_connections WHERE user_id=$1 ORDER BY created_at`, [userId]);
+    const savedProfiles = savedConnections.map(row => ({ row, profile: openSiwcProfile(row) }));
+    if (savedProfiles.some(({ profile }) => profile.revocationPendingAt !== undefined)) {
+      throw new HttpError(409, 'Retry the pending ChatGPT disconnect before connecting another account.');
+    }
+    const saved = selection.connectionId
+      ? savedProfiles.find(({ row }) => row.id === selection.connectionId)
+      : savedProfiles.find(({ row }) => row.active);
+    const row = selection.newConnection ? undefined : saved?.row;
     if (selection.connectionId && !row) throw new HttpError(404, 'This ChatGPT connection was not found.');
-    const profile = row && openSiwcProfile(row);
+    const profile = selection.newConnection ? undefined : saved?.profile;
     exchangeClientId = row?.client_id ?? (!selection.newConnection ? temporaryState(issuedDuringRetry, userId)?.clientId : undefined);
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -430,11 +480,7 @@ siwcRoutes.delete('/siwc', async (req, res) => {
     await accountLock(db, userId);
     const row = await activeConnection(db, userId, true);
     if (!row) return true;
-    const profile = openSiwcProfile(row);
-    const refreshToken = profile.credentials?.refreshToken;
-    const confirmed = !refreshToken || await revokeGrant(row.client_id, refreshToken);
-    await encryptAndSave(db, row, { ...profile, credentials: undefined, contextApprovedAt: undefined }, []);
-    return confirmed;
+    return revokeConnection(db, row);
   });
   notices.delete(userId);
   res.json({ revoked });

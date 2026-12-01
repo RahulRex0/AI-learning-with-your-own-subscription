@@ -6,6 +6,7 @@ import { artifactFields, knowledgeFields, materialFields, messageFields, noteFie
 import { accountFrom, HttpError, optionalId, ownedProject, ownedSession, title, uuid } from './http.js';
 import { publicArtifact, type Artifact } from './learning.js';
 import { getAccountProviderCatalog } from './providers.js';
+import { deleteAccountAfterSiwcRevocation } from './siwc.js';
 import { isSearchAvailable } from './tutor.js';
 
 export const savedProviderSchema = z.object({
@@ -230,6 +231,9 @@ workspaceRoutes.get('/export', async (_req, res) => {
 });
 
 workspaceRoutes.delete('/account', async (_req, res) => {
-  await pool.query('DELETE FROM users WHERE id=$1', [accountFrom(res).id]);
+  const deleted = await deleteAccountAfterSiwcRevocation(accountFrom(res).id);
+  if (!deleted) {
+    throw new HttpError(503, 'Account deletion paused because ChatGPT did not confirm every grant revocation. Retry, or revoke Study AI access in ChatGPT settings.');
+  }
   res.clearCookie('study_session', cookieOptions).status(204).end();
 });
