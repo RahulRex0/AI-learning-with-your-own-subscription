@@ -183,7 +183,8 @@ test('retrying an interrupted turn after refresh keeps the draft, attachment and
   await expect(editor(page)).toHaveValue(prompt);
   await expect(button(page, 'Remove ' + filename)).toBeVisible();
   await button(page, 'Send message').click();
-  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  // The completed message renders after the stream confirms the save.
+  await expect(page.getByRole('article').getByText(fixtureReply, { exact: true })).toBeVisible();
   expect(currentSession(page)).toBe(id);
   expect(requests).toHaveLength(2);
   expect(requests[0].requestId).toMatch(/^[0-9a-f-]{36}$/u);
