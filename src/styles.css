@@ -158,6 +158,7 @@ input[type='checkbox'], input[type='radio'], input[type='range'] { accent-color:
 }
 .welcome-scroll { overflow: auto; min-height: 0; height: 100%; scrollbar-width: thin; }
 .welcome { max-width: 1000px; margin: 0 auto; padding: 33px 28px 30px; }
+.sign-in-page { max-width: 540px; }
 .open-page {
   container-type: inline-size;
   padding-block: clamp(1.625rem, 4vw, 3rem) 1.25rem;

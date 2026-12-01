@@ -24,6 +24,8 @@ function completedResponse(page, completed) {
 
 test.beforeEach(async ({ page, baseURL }) => {
   await page.context().route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
+  const guest = await page.request.post('/api/auth/guest', { headers: { origin: baseURL }, data: {} });
+  expect(guest.status()).toBe(201);
 });
 
 test('rapid roadmap changes stay visible, can recover a failed save, and survive reload and undo', async ({ page }) => {

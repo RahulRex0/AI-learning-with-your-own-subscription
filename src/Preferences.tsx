@@ -5,6 +5,7 @@ import { api, type Settings, type Workspace } from './api'
 import { modeInfo, modeOrder } from './study'
 import { ChatGPTConnection } from './ChatGPTConnection'
 import { ReasoningEffortOptions } from './ReasoningEffortOptions'
+import { AccountForm } from './AccountForm'
 
 export type PreferencesTab = 'provider' | 'study' | 'account'
 
@@ -23,7 +24,6 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [register, setRegister] = useState(true)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [confirmMemory, setConfirmMemory] = useState(false)
   const [draft, setDraft] = useState(selection)
@@ -53,18 +53,6 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
 
   function updateSettings(update: Partial<Settings>) {
     return api<Settings>('/settings', 'PATCH', update).then(onSettings)
-  }
-
-  function auth(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    void action(async () => {
-      const name = form.get('name')
-      await api(`/auth/${register ? 'register' : 'login'}`, 'POST', {
-        email: form.get('email'), password: form.get('password'), ...(name ? { name } : {}),
-      })
-      await onIdentity()
-    }, register ? 'Your account is ready.' : 'Signed in.')
   }
 
   function saveProvider(event: FormEvent<HTMLFormElement>) {
@@ -175,13 +163,7 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
       {tab === 'account' && (
         <>
           {data.user.isGuest ? (
-            <form className="fields" onSubmit={auth}>
-              <p className="field-help">Your guest workspace is saved in this browser. Create an account to open it on another device.</p>
-              {register && <label>Name <input name="name" autoComplete="name" maxLength={60} required /></label>}
-              <label>Email <input type="email" name="email" autoComplete="email" required /></label>
-              <label>Password <input type="password" name="password" minLength={10} maxLength={200} autoComplete={register ? 'new-password' : 'current-password'} required /></label>
-              <div className="dialog-actions"><button type="button" className="button quiet" onClick={() => { setRegister(!register); setError('') }}>{register ? 'I already have an account' : 'Create an account'}</button><button className="button primary" type="submit" disabled={busy}>{register ? 'Create account' : 'Sign in'}</button></div>
-            </form>
+            <AccountForm guest disabled={busy} onBusyChange={setBusy} onIdentity={onIdentity} />
           ) : (
             <div className="account-line">
               <span className="avatar">{data.user.name.slice(0, 1).toUpperCase()}</span><div><strong>{data.user.name}</strong><p>{data.user.email}</p></div>

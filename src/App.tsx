@@ -22,6 +22,7 @@ import { ArtifactCard, LearningWorkspace, type WorkspaceAction, type WorkspaceAr
 import { Library } from './Library'
 import { KnowledgeEvidence } from './KnowledgeEvidence'
 import { Preferences, type PreferencesTab } from './Preferences'
+import { AccountForm } from './AccountForm'
 import { ChatGPTApprovalDialog } from './ChatGPTApprovalDialog'
 import { dueCards, modeInfo, modeOrder, physicsExample, starters, tones } from './study'
 import { useMobileNavigation } from './useMobileNavigation'
@@ -133,6 +134,7 @@ export function App() {
   const [dialogIssue, setDialogIssue] = useState('')
   const [deleteConfirmation, setDeleteConfirmation] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [guestAvailable, setGuestAvailable] = useState<boolean>()
   const loadingSession = useRef(0)
   const sending = useRef<AbortController | null>(null)
   const sendingTurn = useRef<{ sessionId: string; requestId: string; stopping?: Promise<boolean> }>(null)
@@ -212,7 +214,12 @@ export function App() {
           restoreComposer(next.user.id, newDraft, next.materials)
         }
       } catch (error) {
-        if (active) setIssue((error as Error).message)
+        if (!active) return
+        if (error instanceof HttpResponseError && error.status === 401) {
+          setGuestAvailable(error.code === 'workspace_guest_available')
+        } else {
+          setIssue((error as Error).message)
+        }
       } finally {
         if (active) setLoading(false)
       }
@@ -849,7 +856,19 @@ export function App() {
   }
 
   async function authChanged() {
-    const next = await api<Workspace>('/workspace?archived=true')
+    let next: Workspace
+    try {
+      next = await api<Workspace>('/workspace?archived=true')
+    } catch (error) {
+      if (!(error instanceof HttpResponseError) || error.status !== 401) throw error
+      artifactQueue.clear()
+      newSession(undefined, 'adaptive', false)
+      setData(undefined)
+      setSelection(undefined)
+      setModal(null)
+      setGuestAvailable(error.code === 'workspace_guest_available')
+      return
+    }
     if (data?.user.id === next.user.id) { setData(rememberArtifacts(next)); return }
     artifactQueue.clear()
     newSession(undefined, next.settings.defaultMode, false)
@@ -883,6 +902,15 @@ export function App() {
     setSearch(false)
     setPane(false)
   }
+
+  if (guestAvailable !== undefined) return <main className="welcome-scroll">
+    <div className="welcome sign-in-page">
+      <section className="open-page" aria-labelledby="sign-in-heading">
+        <h1 id="sign-in-heading" className="open-page-title">Sign in to Study AI</h1>
+      </section>
+      <AccountForm allowGuest={guestAvailable} onIdentity={() => window.location.reload()} />
+    </div>
+  </main>
 
   const visibleTitle = view === 'study' ? session?.session.title ?? 'New session' : view === 'project' ? project?.title ?? 'Project' : { library: 'Study library', reviews: 'Revision queue', history: 'Session history' }[view]
   const showThread = view === 'study' && Boolean(session?.messages.length || pending)

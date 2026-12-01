@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { sessionFields, transaction } from './db.js';
+import { sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, ownedSession, uuid, type StudySession } from './http.js';
 
 type Turn = { id: string; role: 'user' | 'assistant'; content: string; created_at: string };
@@ -11,7 +11,7 @@ branchRoutes.post('/sessions/:id/branches', async (req, res) => {
   const user = accountFrom(res);
   const parent = await ownedSession(uuid.parse(req.params.id), user.id);
   const { messageId, operation } = z.object({ messageId: uuid, operation: z.enum(['edit', 'retry']) }).parse(req.body);
-  const result = await transaction(async db => {
+  const result = await storageTransaction(async db => {
     const { rows: [selected] } = await db.query<Turn>(`
       SELECT id,role,content,created_at::text FROM messages
       WHERE id=$1 AND session_id=$2 AND user_id=$3`, [messageId, parent.id, user.id]);

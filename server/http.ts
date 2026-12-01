@@ -9,6 +9,13 @@ export class HttpError extends Error {
   }
 }
 
+export function storageLimitError(error: unknown) {
+  if (!(error instanceof Error) || !('code' in error)) return;
+  if (error.code === 'P5101') return new HttpError(409, 'Your workspace storage is full. Delete items to make room.', 'workspace_storage_full');
+  if (error.code === 'P5102') return new HttpError(507, 'Study AI is at its storage limit. Contact the instance operator.', 'instance_storage_full');
+  if (error.code === 'P5103') return new HttpError(503, 'Study AI is at its account capacity. Contact the instance operator.', 'instance_accounts_full');
+}
+
 export const uuid = z.string().uuid();
 export const title = z.string().trim().min(1).max(120);
 export const optionalId = uuid.nullable().optional();

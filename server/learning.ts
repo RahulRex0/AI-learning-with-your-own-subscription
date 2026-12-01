@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { artifactContentRevision, artifactEditSchema, artifactRevision } from '../shared/artifact-edit.js';
 import type { Component, Assessment } from '../shared/protocol.js';
 import { quizRunSchema, type QuizSummary } from '../shared/quiz.js';
-import { artifactFields, knowledgeFields, pool, reviewFields, transaction, type Database } from './db.js';
+import { artifactFields, knowledgeFields, pool, reviewFields, storageTransaction, type Database } from './db.js';
 import { diagnostic } from './diagnostics.js';
 import { accountFrom, HttpError, uuid } from './http.js';
 import { completedQuizOutcome, quizMasteryScore, rubricScores } from './quiz-policy.js';
@@ -192,7 +192,7 @@ learningRoutes.patch('/artifacts/:id/content', async (req, res) => {
   const id = uuid.parse(req.params.id);
   const user = accountFrom(res);
   const edit = artifactEditSchema.parse(req.body);
-  const result = await transaction(async db => {
+  const result = await storageTransaction(async db => {
     const artifact = await lockedArtifact(db, id, user.id);
     requireRevision(artifact, edit.revision);
     const state: Artifact['state'] = { ...artifact.state, contentRevision: edit.revision + 1 };
@@ -265,7 +265,7 @@ learningRoutes.post('/artifacts/:id/review', async (req, res) => {
     cardIndex: z.number().int().min(0).max(23), rating: reviewRating, revision: artifactContentRevision.optional(),
   }).parse(req.body);
   const user = accountFrom(res);
-  const result = await transaction(async (db) => {
+  const result = await storageTransaction(async (db) => {
     const artifact = await lockedArtifact(db, id, user.id);
     requireRevision(artifact, revision);
     const card = artifact.component.type === 'flashcards' ? artifact.component.cards[cardIndex] : undefined;
@@ -304,7 +304,7 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
   const id = uuid.parse(req.params.id);
   const { action, answer } = z.object({ action: z.enum(['hint', 'answer', 'reveal', 'skip']), answer: z.number().int().min(0).max(5).optional() }).parse(req.body);
   const user = accountFrom(res);
-  const result = await transaction(async (db) => {
+  const result = await storageTransaction(async (db) => {
     const artifact = await lockedArtifact(db, id, user.id);
     const item = artifact.component;
     if (item.type !== 'quiz') throw new HttpError(404, 'Quiz question not found.');

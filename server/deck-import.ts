@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { componentSchema, flashcardSchema, type Flashcard } from '../shared/protocol.js';
-import { artifactFields, sessionFields, transaction } from './db.js';
+import { artifactFields, sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, optionalId, ownedProject, title, type StudySession } from './http.js';
 import type { Artifact } from './learning.js';
 
@@ -45,7 +45,7 @@ deckImportRoutes.post('/decks/import', async (req, res) => {
   const component = componentSchema.parse({ type: 'flashcards', title: deckTitle, cards });
   await ownedProject(input.projectId, user.id);
 
-  const result = await transaction(async db => {
+  const result = await storageTransaction(async db => {
     const { rows: [session] } = await db.query<StudySession>(
       `INSERT INTO study_sessions(user_id,project_id,title,mode)
        VALUES($1,$2,$3,'flashcards') RETURNING ${sessionFields}`,

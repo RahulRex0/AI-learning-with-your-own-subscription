@@ -175,7 +175,9 @@ test('deck and roadmap edits preserve progress through reordering and reject sta
     assert.deepEqual(staleMilestone.artifact.state.completed, [0, 1]);
 
     // Simulate upgrading a populated pre-version database, then run the startup migration twice.
-    await pool.query('DROP TRIGGER artifact_state_version ON artifacts; ALTER TABLE artifacts DROP COLUMN state_version');
+    await pool.query(`DROP TABLE study_ai_schema_revision;
+      DROP TRIGGER artifact_state_version ON artifacts;
+      ALTER TABLE artifacts DROP COLUMN state_version`);
     await migrate();
     await migrate();
     const { rows: [migrated] } = await pool.query('SELECT state_version, state FROM artifacts WHERE id=$1', [roadmap.id]);

@@ -4,8 +4,8 @@ import { z } from 'zod';
 import { credentialSourceSchema, modeSchema, providerIdSchema, type Activity, type Component, type ProviderSelection } from '../shared/protocol.js';
 import { quizOptionsSchema, quizRunSchema, type QuizRun } from '../shared/quiz.js';
 import { rateLimit, type Account } from './auth.js';
-import { artifactFields, messageFields, pool, sessionFields, transaction } from './db.js';
-import { accountFrom, HttpError, ownedSession, uuid, type StudySession } from './http.js';
+import { artifactFields, messageFields, pool, sessionFields, storageTransaction } from './db.js';
+import { accountFrom, HttpError, ownedSession, storageLimitError, uuid, type StudySession } from './http.js';
 import { publicArtifact, recordAssessment, type Artifact } from './learning.js';
 import { getProviderCatalog, getProviderModels, ProviderError, resolveProvider, type ModelMessage } from './providers.js';
 import { requireSiwcContextApproval } from './siwc.js';
@@ -329,7 +329,7 @@ conversationRoutes.post('/sessions/:id/messages',
         });
         if (controller.signal.aborted) return;
 
-        const result = await transaction(async (db) => {
+        const result = await storageTransaction(async (db) => {
           const { rows: [active] } = await db.query<{ project_id: string | null }>(
             'SELECT project_id FROM study_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE', [session.id, user.id],
           );
@@ -408,9 +408,10 @@ conversationRoutes.post('/sessions/:id/messages',
           return { userMessage, assistantMessage, artifacts, session: updated, answeredQuiz, continuedQuiz };
         });
         emit({ type: 'done', ...result, notice: reply.notice });
-      } catch (error) {
+      } catch (cause) {
         if (controller.signal.aborted) return;
-        if (!streaming) throw error;
+        if (!streaming) throw cause;
+        const error = storageLimitError(cause) ?? cause;
         const known = error instanceof HttpError || error instanceof ProviderError;
         const code = error instanceof HttpError ? error.code : error instanceof ProviderError ? error.category : undefined;
         if (!known && !(error instanceof Error && error.name === 'TimeoutError')) {

@@ -30,6 +30,7 @@ test('public inference authorizes accounts and coordinates usage in PostgreSQL',
     WEB_PORT: '5173',
     TRUST_PROXY_HOPS: '0',
     APP_ORIGIN: '',
+    STUDY_ALLOW_GUESTS: 'false',
     STUDY_INFERENCE_ACCOUNT_DAILY_REQUESTS: '40',
     STUDY_INFERENCE_ACCOUNT_DAILY_TOKENS: '500000',
     STUDY_INFERENCE_GLOBAL_DAILY_REQUESTS: '400',
@@ -49,7 +50,7 @@ test('public inference authorizes accounts and coordinates usage in PostgreSQL',
   await admin.query('CREATE SCHEMA ' + schema);
 
   const { migrate, pool } = await import('../server/db.js');
-  const { register, requireAccount } = await import('../server/auth.js');
+  const { createGuest, register, requireAccount } = await import('../server/auth.js');
   const { HttpError } = await import('../server/http.js');
   const { generate, ProviderError, resolveProvider } = await import('../server/providers.js');
   const { assertInferenceAllowed, reserveInference } = await import('../server/inference-access.js');
@@ -93,6 +94,7 @@ test('public inference authorizes accounts and coordinates usage in PostgreSQL',
   const app = express();
   app.use(express.json());
   app.post('/register', register);
+  app.post('/guest', createGuest);
   app.use(workspaceEntry);
   app.use(requireAccount, workspaceRoutes, conversationRoutes);
   const handleError: ErrorRequestHandler = (error, _req, res, _next) => {
@@ -110,7 +112,7 @@ test('public inference authorizes accounts and coordinates usage in PostgreSQL',
       method: payload ? 'POST' : 'GET',
       headers: {
         ...(cookie ? { cookie } : {}),
-        ...(payload ? { 'content-type': 'application/json' } : {}),
+      ...(payload ? { 'content-type': 'application/json', origin: root } : {}),
       },
       body: payload ? JSON.stringify(payload) : undefined,
     });
@@ -138,8 +140,13 @@ test('public inference authorizes accounts and coordinates usage in PostgreSQL',
     };
     await migrate();
     await migrate();
-    const workspace = await request('/workspace');
-    const guestCookie = cookieOf(workspace);
+    const signedOut = await request('/workspace');
+    assert.equal(signedOut.status, 401);
+    assert.equal((await signedOut.json()).code, 'workspace_signed_out');
+    assert.equal((await request('/guest', undefined, {})).status, 403);
+    process.env.STUDY_ALLOW_GUESTS = 'true';
+    const guestCookie = cookieOf(await request('/guest', undefined, {}));
+    const workspace = await request('/workspace', guestCookie);
     const guest = await workspace.json();
     assert.equal(guest.user.isGuest, true);
     assert.equal(guest.providers.find(({ id }: { id: string }) => id === 'openai').enabled, false);

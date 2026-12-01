@@ -38,6 +38,16 @@ Use your own hostname and set its DNS records for the proxy. Set `TRUST_PROXY_HO
 
 Use API-key or privately hosted inference providers for a public instance. Hosted ChatGPT plan usage requires a separate provider integration. [OpenAI’s hosted partner interest form](https://openai.com/form/sign-in-with-chatgpt-interest/)
 
+### Guest workspaces and storage limits
+
+Guest creation is disabled by default. Set `STUDY_ALLOW_GUESTS=true` to show **Continue as guest** on the sign-in screen. Existing guests can continue using, exporting, or claiming their workspace while their session is valid. A guest session lasts up to 30 days. The application removes expired unclaimed guest workspaces and their study data in batches. Claiming a guest workspace by creating an account preserves its data.
+
+PostgreSQL enforces shared storage limits across API workers. The defaults are 10,000 study records and 128 MiB of logical study content per workspace, 200,000 records and 2 GiB across the instance, and 5,000 guest and registered accounts combined. Existing workspaces at or above a limit can sign in, export, and remove data. A separate limit keeps up to 10 login sessions per account.
+
+To inspect or adjust the limits, use the database's `storage_quota_limits` table. For example, an operator can raise the instance's logical study-content limit to 4 GiB with `UPDATE storage_quota_limits SET instance_bytes = 4294967296 WHERE singleton;`. Account for PostgreSQL indexes, WAL, and backups when sizing disk storage.
+
+Pause all API workers during the first upgrade that adds these limits. The startup migration counts existing study data before the upgraded API serves requests. The time this takes depends on the volume of existing content.
+
 ### Instance-funded inference
 
 Public instances require an operator grant before an account can use an instance API key or a server-managed endpoint, including keyless loopback Ollama and LM Studio. A local endpoint can forward work to a paid service. Guests can connect their own keys for the built-in cloud providers. An OpenAI-compatible endpoint needs a grant even when the learner supplies a key, since the endpoint operator controls how it authenticates and pays for requests.

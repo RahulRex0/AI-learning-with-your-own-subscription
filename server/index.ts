@@ -1,9 +1,10 @@
 import 'dotenv/config';
 import express, { type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
-import { login, logout, rateLimit, register, requireAccount } from './auth.js';
+import { createGuest, login, logout, rateLimit, register, requireAccount } from './auth.js';
+import { purgeExpiredAccounts } from './account-cleanup.js';
 import { migrate, pool } from './db.js';
-import { HttpError } from './http.js';
+import { HttpError, storageLimitError } from './http.js';
 import { ProviderError } from './providers.js';
 import { conversationRoutes } from './conversation.js';
 import { branchRoutes } from './branches.js';
@@ -65,6 +66,7 @@ api.get('/health', async (_req, res) => {
   res.json({ ok: true });
 });
 api.post('/auth/register', rateLimit(10, 60_000), register);
+api.post('/auth/guest', rateLimit(60, 60_000), createGuest);
 api.post('/auth/login', rateLimit(10, 60_000), login);
 api.post('/auth/logout', logout);
 api.use(workspaceEntry);
@@ -77,6 +79,7 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
     next(error);
     return;
   }
+  error = storageLimitError(error) ?? error;
   if (error instanceof HttpError || error instanceof ProviderError) {
     res.status(error.status).json({
       error: error.message,
@@ -110,9 +113,25 @@ try {
   await migrate();
   const listener = app.listen(port, host, () => console.log('Study AI listening on http://' + host + ':' + port));
   let shuttingDown = false;
+  let cleaning = false;
+  async function cleanup() {
+    if (cleaning || shuttingDown) return;
+    cleaning = true;
+    try {
+      await purgeExpiredAccounts();
+    } catch (error) {
+      console.error('Could not clean up expired accounts and sessions.', error instanceof Error ? error.name : 'UnknownError');
+    } finally {
+      cleaning = false;
+    }
+  }
+  const cleanupTimer = setInterval(() => void cleanup(), 60_000);
+  cleanupTimer.unref();
+  void cleanup();
   const close = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(cleanupTimer);
     listener.close(() => void pool.end());
     listener.closeIdleConnections();
     setTimeout(() => process.exit(0), 8000).unref();
