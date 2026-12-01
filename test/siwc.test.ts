@@ -50,8 +50,8 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     SIWC_TOKEN_KEY: randomBytes(32).toString('hex'),
     OPENAI_API_KEY: 'this-key-must-not-be-used',
   });
-  const [{ migrate, pool }, { openSiwcProfile, sealSiwcProfile, siwcRoutes }, { getAccountProviderCatalog, resolveProvider, generate }, { conversationRoutes }] = await Promise.all([
-    import('../server/db.js'), import('../server/siwc.js'), import('../server/providers.js'), import('../server/conversation.js'),
+  const [{ migrate, pool }, { openSiwcProfile, sealSiwcProfile, siwcRoutes }, { getAccountProviderCatalog, resolveProvider, generate }, { conversationRoutes }, { workspaceRoutes }] = await Promise.all([
+    import('../server/db.js'), import('../server/siwc.js'), import('../server/providers.js'), import('../server/conversation.js'), import('../server/workspace.js'),
   ]);
   t.after(() => pool.end());
   await migrate();
@@ -66,7 +66,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     if (id !== owner.id && id !== outsider.id) { res.status(401).end(); return; }
     res.locals.account = { id, settings: {} };
     next();
-  }, siwcRoutes, conversationRoutes);
+  }, workspaceRoutes, siwcRoutes, conversationRoutes);
   const errors: ErrorRequestHandler = (error, _req, res, _next) => {
     res.status(error.status ?? 500).json({ error: error.message });
   };
@@ -81,6 +81,8 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   let authorization: URL;
   let activeToken = 'mock-access';
   let lastRevoke = '';
+  let revokeStatus = 200;
+  const revokedClients: string[] = [];
   let refreshCount = 0;
   let inferenceCount = 0;
   const inferenceResponses: Response[] = [];
@@ -90,6 +92,8 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   const issuer = 'https://auth.openai.com';
   const api = 'https://api.openai.com/v1';
   const clientId = 'oaiapp_fixture';
+  const secondClientId = 'oaiapp_other_fixture';
+  const accessOnlyClientId = 'oaiapp_access_fixture';
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const signingKey = { ...await exportJWK(publicKey), kid: 'siwc-fixture', alg: 'RS256', use: 'sig' };
   const grantedScopes = 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct';
@@ -102,12 +106,14 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
         return Response.json({ revocation_endpoint: issuer + '/oauth/revoke' });
       }
       const form = new URLSearchParams(String(init?.body));
-      assert.equal(form.get('client_id'), clientId);
       if (url.pathname === '/oauth/revoke') {
+        assert.ok([clientId, secondClientId, accessOnlyClientId].includes(form.get('client_id') ?? ''));
+        revokedClients.push(form.get('client_id')!);
         lastRevoke = form.get('token') ?? '';
-        assert.equal(form.get('token_type_hint'), 'refresh_token');
-        return new Response('');
+        assert.ok(['refresh_token', 'access_token'].includes(form.get('token_type_hint') ?? ''));
+        return new Response('', { status: revokeStatus });
       }
+      assert.equal(form.get('client_id'), clientId);
       assert.equal(url.pathname, '/api/accounts/oauth/token');
       assert.equal(form.get('resource'), api);
       if (form.get('grant_type') === 'refresh_token') {
@@ -230,10 +236,13 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   assert.throws(() => openSiwcProfile({ ...record, user_id: outsider.id }), /could not unlock/);
   const { credentials, ...identity } = openSiwcProfile(record);
   assert.ok(credentials);
-  const secondClientId = 'oaiapp_other_fixture';
   const otherProfile = sealSiwcProfile({ ...identity, credentials, subject: 'other-confirmed-identity', contextApprovedAt: undefined }, owner.id, secondClientId);
   const { rows: [other] } = await pool.query<{ id: string }>(
     'INSERT INTO siwc_connections(user_id,client_id,sealed_profile) VALUES($1,$2,$3) RETURNING id', [owner.id, secondClientId, otherProfile]);
+  const accessOnlyProfile = sealSiwcProfile({
+    ...identity, credentials: { ...credentials, accessToken: 'mock-access-only', refreshToken: undefined }, contextApprovedAt: undefined,
+  }, owner.id, accessOnlyClientId);
+  await pool.query('INSERT INTO siwc_connections(user_id,client_id,sealed_profile) VALUES($1,$2,$3)', [owner.id, accessOnlyClientId, accessOnlyProfile]);
   const select = (id: string) => request('/siwc/select', { method: 'POST', body: { connectionId: id } });
   assert.equal((await (await select(other.id)).json()).connection.contextApproved, false);
   assert.equal((await request('/siwc/approval', approve)).status, 404);
@@ -443,10 +452,36 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
 
   const again = await request('/siwc/start', { method: 'POST', body: { connectionId: status.connection.id } });
   const reauth = new URL((await again.json()).authorizationUrl);
+  authorization = reauth;
   assert.equal(reauth.searchParams.get('client_id'), clientId);
   assert.equal(reauth.searchParams.get('ext_agent_host_id'), hostId);
   assert.equal(reauth.searchParams.get('agent_name_hint'), null);
-  assert.equal((await request('/siwc/cancel', { method: 'POST' })).status, 204);
+  const reauthCallback = new URL(reauth.searchParams.get('redirect_uri')!);
+  reauthCallback.searchParams.set('state', reauth.searchParams.get('state')!);
+  reauthCallback.searchParams.set('code', 'mock-code');
+  assert.equal((await requester(reauthCallback)).status, 200);
+
+  revokeStatus = 503;
+  assert.deepEqual(await (await request('/siwc', { method: 'DELETE' })).json(), { revoked: false });
+  const pendingDisconnect = (await (await request('/siwc')).json()).connection;
+  assert.equal(pendingDisconnect.revocationPending, true);
+  assert.equal(pendingDisconnect.planEnabled, false);
+  assert.deepEqual(pendingDisconnect.models, []);
+  const { rows: [pendingRecord] } = await pool.query('SELECT user_id,client_id,sealed_profile FROM siwc_connections WHERE id=$1', [connectionId]);
+  assert.equal(openSiwcProfile(pendingRecord).credentials?.refreshToken, 'mock-renewable');
+  await assert.rejects(generate(model, 'Act as a tutor.', turn), /awaiting provider revocation/);
+  assert.equal((await request('/siwc/start', { method: 'POST', body: { connectionId } })).status, 409);
+  assert.equal((await request('/siwc/start', { method: 'POST', body: { newConnection: true } })).status, 409);
+  const beforeAccountRevocation = revokedClients.length;
+  assert.equal((await request('/account', { method: 'DELETE' })).status, 503);
+  assert.deepEqual([...new Set(revokedClients.slice(beforeAccountRevocation))].sort(), [clientId, secondClientId, accessOnlyClientId].sort());
+  assert.equal((await pool.query('SELECT 1 FROM users WHERE id=$1', [owner.id])).rowCount, 1);
+
+  revokeStatus = 200;
+  assert.deepEqual(await (await request('/siwc', { method: 'DELETE' })).json(), { revoked: true });
+  assert.equal(openSiwcProfile((await pool.query('SELECT user_id,client_id,sealed_profile FROM siwc_connections WHERE id=$1', [connectionId])).rows[0]).credentials, undefined);
+  assert.equal((await request('/account', { method: 'DELETE' })).status, 204);
+  assert.equal((await pool.query('SELECT 1 FROM users WHERE id=$1', [owner.id])).rowCount, 0);
 
   process.env.WEB_HOST = '0.0.0.0';
   assert.equal((await (await request('/siwc')).json()).available, false);
