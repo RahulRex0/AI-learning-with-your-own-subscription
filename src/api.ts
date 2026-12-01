@@ -21,7 +21,7 @@ export interface Message {
   id: string; role: 'user' | 'assistant'; content: string; activity?: Activity | null
   provider?: string | null; model?: string | null; createdAt: string
 }
-export interface Artifact { id: string; sessionId: string; messageId: string; component: Component; state: Record<string, unknown>; updatedAt: string }
+export interface Artifact { id: string; sessionId: string; messageId: string; component: Component; state: Record<string, unknown>; stateVersion: number; updatedAt: string }
 export interface Material { id: string; sessionId: string | null; projectId: string | null; name: string; mimeType: string; createdAt: string; content?: string }
 export interface Note { id: string; sessionId: string | null; projectId: string | null; title: string; content: string; updatedAt: string }
 export interface Knowledge { id: string; projectId: string | null; concept: string; mastery: number; evidenceCount: number; misconception: string | null; dueAt: string | null }
@@ -35,15 +35,17 @@ export interface SessionDetail { session: Session; messages: Message[]; artifact
 type StreamEvent =
   | { type: 'delta'; text: string }
   | { type: 'done'; userMessage: Message; assistantMessage: Message; artifacts: Artifact[]; session: Session; answeredQuiz?: Artifact; continuedQuiz?: Artifact; notice?: string }
-  | { type: 'error'; error: string }
+  | { type: 'error'; error: string; code?: string; details?: Record<string, number> }
 export type SentMessage = Extract<StreamEvent, { type: 'done' }>
 export type TurnStatus = { status: 'completed'; result: SentMessage } | { status: 'in-progress' | 'unknown' } | { status: 'interrupted'; stopped?: boolean }
 
 export class HttpResponseError extends Error {
-  constructor(message: string, readonly status: number) { super(message) }
+  constructor(message: string, readonly status: number, readonly code?: string, readonly details?: Record<string, number>) { super(message) }
 }
 
-export class TurnResponseError extends Error {}
+export class TurnResponseError extends Error {
+  constructor(message: string, readonly code?: string, readonly details?: Record<string, number>) { super(message) }
+}
 
 export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch('/api' + path, {
@@ -57,7 +59,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
 async function responseError(res: Response) {
   try {
     const body = await res.json()
-    if (typeof body.error === 'string') return new HttpResponseError(body.error, res.status)
+    if (typeof body.error === 'string') return new HttpResponseError(body.error, res.status, body.code, body.details)
   } catch {
     // Preserve the HTTP status when an intermediary returns a non-JSON response.
   }
@@ -83,7 +85,7 @@ export async function streamMessage(
     if (!line.trim()) return
     const event: StreamEvent = JSON.parse(line)
     if (event.type === 'delta') onDelta(event.text)
-    if (event.type === 'error') throw new TurnResponseError(event.error)
+    if (event.type === 'error') throw new TurnResponseError(event.error, event.code, event.details)
     if (event.type === 'done') result = event
   }
   try {

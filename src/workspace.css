@@ -479,6 +479,10 @@
   background: var(--surface);
 }
 
+.lw-option-text {
+  white-space: pre-wrap;
+}
+
 .lw-option input {
   position: absolute;
   width: 1px;

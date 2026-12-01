@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -5,8 +6,9 @@ import { artifactContentRevision, artifactEditSchema, artifactRevision } from '.
 import type { Component, Assessment } from '../shared/protocol.js';
 import { quizRunSchema, type QuizSummary } from '../shared/quiz.js';
 import { artifactFields, knowledgeFields, pool, reviewFields, transaction, type Database } from './db.js';
+import { diagnostic } from './diagnostics.js';
 import { accountFrom, HttpError, uuid } from './http.js';
-import { writtenQuizPassScore } from './tutor.js';
+import { completedQuizOutcome, quizMasteryScore, rubricScores } from './quiz-policy.js';
 
 export type Artifact = {
   id: string;
@@ -14,6 +16,7 @@ export type Artifact = {
   messageId: string;
   component: Component;
   state: Record<string, unknown>;
+  stateVersion: number;
   updatedAt: string;
 };
 
@@ -74,6 +77,7 @@ export function reviewSchedule(rating: Rating, previous?: ReviewState, at = Date
 
 const patchState = z.object({
   revision: artifactContentRevision.optional(),
+  stateVersion: z.number().int().min(0).max(2_147_483_647),
   state: z.object({
     index: z.number().int().min(0).max(100).optional(),
     revealed: z.boolean().optional(),
@@ -101,16 +105,11 @@ const quizState = z.object({
   canHint: z.boolean().optional(),
 });
 
-const quizOutcomeSchema = z.enum(['independent', 'supported', 'partial', 'incorrect', 'revealed']);
-
-export function completedQuizOutcome(score: number, usedSupport: boolean): z.infer<typeof quizOutcomeSchema> {
-  if (score >= writtenQuizPassScore) return usedSupport ? 'supported' : 'independent';
-  return score >= 40 ? 'partial' : 'incorrect';
-}
+const quizOutcomeSchema = z.enum(['independent', 'supported', 'partial', 'incorrect', 'revealed', 'skipped']);
 
 async function lockedArtifact(db: Database, id: string, userId: string) {
   const { rows: [artifact] } = await db.query<Artifact & { projectId: string | null; temporary: boolean }>(`
-    SELECT a.id,a.session_id AS "sessionId",a.message_id AS "messageId",a.component,a.state,
+    SELECT a.id,a.session_id AS "sessionId",a.message_id AS "messageId",a.component,a.state,a.state_version AS "stateVersion",
       a.updated_at AS "updatedAt",s.project_id AS "projectId",s.temporary
     FROM artifacts a JOIN study_sessions s ON s.id=a.session_id
     WHERE a.id=$1 AND a.user_id=$2 FOR UPDATE OF a`,
@@ -237,16 +236,26 @@ learningRoutes.patch('/artifacts/:id/content', async (req, res) => {
 learningRoutes.patch('/artifacts/:id', async (req, res) => {
   const user = accountFrom(res);
   const id = uuid.parse(req.params.id);
-  const { state, revision = 0 } = patchState.parse(req.body);
+  const { state, revision = 0, stateVersion } = patchState.parse(req.body);
+  const correlationId = randomUUID();
   const { rows: [artifact] } = await pool.query<Artifact>(`
     UPDATE artifacts SET state=state || $3::jsonb,updated_at=now()
-    WHERE id=$1 AND user_id=$2 AND COALESCE(state->>'contentRevision','0')=$4
-    RETURNING ${artifactFields}`, [id, user.id, JSON.stringify(state), String(revision)]);
+    WHERE id=$1 AND user_id=$2 AND COALESCE(state->>'contentRevision','0')=$4 AND state_version=$5
+    RETURNING ${artifactFields}`, [id, user.id, JSON.stringify(state), String(revision), stateVersion]);
   if (!artifact) {
-    const { rowCount } = await pool.query('SELECT 1 FROM artifacts WHERE id=$1 AND user_id=$2', [id, user.id]);
-    if (rowCount) throw new HttpError(409, staleArtifactMessage);
-    throw new HttpError(404, 'Learning activity not found.');
+    const { rows: [current] } = await pool.query<Artifact>(
+      `SELECT ${artifactFields} FROM artifacts WHERE id=$1 AND user_id=$2`, [id, user.id],
+    );
+    if (!current) throw new HttpError(404, 'Learning activity not found.');
+    diagnostic('artifact_save', {
+      correlationId,
+      errorCode: 'artifact_state_conflict',
+      saveConflict: artifactRevision(current.state) === revision ? 'stale_state' : 'stale_content',
+    });
+    res.status(409).json({ error: staleArtifactMessage, code: 'artifact_state_conflict', artifact: publicArtifact(current) });
+    return;
   }
+  diagnostic('artifact_save', { correlationId, saveConflict: 'saved' });
   res.json(publicArtifact(artifact));
 });
 
@@ -293,7 +302,7 @@ learningRoutes.post('/artifacts/:id/review', async (req, res) => {
 
 learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
   const id = uuid.parse(req.params.id);
-  const { action, answer } = z.object({ action: z.enum(['hint', 'answer', 'reveal']), answer: z.number().int().min(0).max(5).optional() }).parse(req.body);
+  const { action, answer } = z.object({ action: z.enum(['hint', 'answer', 'reveal', 'skip']), answer: z.number().int().min(0).max(5).optional() }).parse(req.body);
   const user = accountFrom(res);
   const result = await transaction(async (db) => {
     const artifact = await lockedArtifact(db, id, user.id);
@@ -318,13 +327,16 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
       }
       state.feedback = undefined;
       state.canHint = state.hintCount < Math.max(1, hints.length);
+    } else if (action === 'skip') {
+      state.done = true;
+      state.correct = false;
+      state.feedback = 'Question skipped.';
     } else if (action === 'reveal') {
       if (item.correctIndex === undefined && !item.explanation) throw new HttpError(422, 'Ask the tutor for feedback on this open-ended question.');
       state.done = true;
       state.correct = false;
       state.correctIndex = item.correctIndex;
       state.feedback = item.explanation ?? 'The correct answer is highlighted.';
-      score = state.attempts === 0 ? 20 : undefined;
     } else {
       if (answer === undefined || answer >= item.options.length || item.correctIndex === undefined) {
         throw new HttpError(422, 'Choose an answer from this question’s options or send an open-ended answer to the tutor.');
@@ -339,12 +351,12 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
       } else {
         state.feedback = 'That choice misses the target. Use a hint or try another answer.';
       }
-      if (state.correct) score = state.hintCount > 0 || state.attempts > 1 ? 75 : 95;
-      else if (state.attempts === 1) score = 25;
+      if (state.done) score = state.correct ? rubricScores.correct : rubricScores.incorrect;
     }
 
+    const usedSupport = state.hintCount > 0 || state.attempts > 1;
     const quizOutcome = state.done && quizRunSchema.safeParse(artifact.state.quizRun).success
-      ? action === 'reveal' ? 'revealed' : completedQuizOutcome(score ?? 0, state.hintCount > 0 || state.attempts > 1)
+      ? action === 'reveal' ? 'revealed' : action === 'skip' ? 'skipped' : completedQuizOutcome(score ?? 0, usedSupport)
       : undefined;
     const { rows: [saved] } = await db.query<Artifact>(
       `UPDATE artifacts SET state=$3,updated_at=now() WHERE id=$1 AND user_id=$2 RETURNING ${artifactFields}`,
@@ -353,7 +365,7 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
     if (item.concept && score !== undefined && !artifact.temporary && user.settings.memoryEnabled !== false) {
       await recordAssessment(db, user.id, artifact.projectId, 'quiz', id, {
         concept: item.concept,
-        score,
+        score: quizMasteryScore(score, usedSupport),
         misconception: score < 60 && answer !== undefined ? ('Selected ' + item.options[answer]).slice(0, 380) : undefined,
       });
     }
@@ -376,7 +388,7 @@ learningRoutes.get('/artifacts/:id/quiz-summary', async (req, res) => {
     SELECT ${artifactFields} FROM artifacts WHERE session_id=$1 AND user_id=$2
       AND component->>'type'='quiz' AND state->'quizRun'->>'id'=$3 LIMIT 21`, [final.sessionId, userId, run.id]);
   const summary: QuizSummary = {
-    total: run.options.length, independent: 0, supported: 0, partial: 0, incorrect: 0, revealed: 0,
+    total: run.options.length, independent: 0, supported: 0, partial: 0, incorrect: 0, revealed: 0, skipped: 0,
     strengths: [], review: [], nextStep: '',
   };
   const questions = rows.flatMap(({ state, component }) => {

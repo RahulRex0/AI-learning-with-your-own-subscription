@@ -4,7 +4,7 @@ import type { Account } from './auth.js';
 import { pool, sessionFields } from './db.js';
 
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string, readonly details?: Record<string, number>) {
     super(message);
   }
 }

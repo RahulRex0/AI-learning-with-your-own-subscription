@@ -37,8 +37,8 @@ branchRoutes.post('/sessions/:id/branches', async (req, res) => {
     );
     // Reuse only the transcript prefix. Interactive items and mastery evidence stay linked to their original turns.
     await db.query(`
-      INSERT INTO messages(session_id,user_id,role,content,activity,provider,model,created_at)
-      SELECT $1,user_id,role,content,activity,provider,model,created_at
+      INSERT INTO messages(session_id,user_id,role,content,activity,provider,model,prompt_version,interaction_intent,created_at)
+      SELECT $1,user_id,role,content,activity,provider,model,prompt_version,interaction_intent,created_at
       FROM messages WHERE session_id=$2 AND user_id=$3 AND (created_at,id)<($4::timestamptz,$5::uuid)
       ORDER BY created_at,id`, [session.id, parent.id, user.id, prompt.created_at, prompt.id],
     );

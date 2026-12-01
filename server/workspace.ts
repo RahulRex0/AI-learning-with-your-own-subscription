@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol.js';
+import { credentialSourceSchema, modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol.js';
 import { cookieOptions, type Account, viewAccount, workspaceAccount } from './auth.js';
 import { artifactFields, knowledgeFields, materialFields, messageFields, noteFields, pool, projectFields, reviewFields, sessionFields, transaction } from './db.js';
 import { accountFrom, HttpError, optionalId, ownedProject, ownedSession, title, uuid } from './http.js';
@@ -12,6 +12,7 @@ export const savedProviderSchema = z.object({
   id: providerIdSchema,
   model: z.string().trim().min(1).max(240).regex(/^[^\u0000-\u001f\u007f]+$/),
   reasoningEffort: z.enum(reasoningEfforts).optional(),
+  credentialSource: credentialSourceSchema.optional(),
 });
 const settings = z.object({
   appearance: z.enum(['light', 'dark', 'system']).optional(),

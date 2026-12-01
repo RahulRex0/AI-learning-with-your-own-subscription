@@ -148,6 +148,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
       assert.equal(body.model, 'plan-model');
       assert.equal(body.store, false);
       assert.equal(body.stream, true);
+      assert.equal('max_output_tokens' in body, false);
       inferenceReasoning.push(body.reasoning);
       const direct = body.instructions === 'Act as a tutor.';
       if (direct) assert.deepEqual(body.input, [{ role: 'user', content: 'Practice' }]);
@@ -251,7 +252,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   assert.match(await approvedMessage.text(), /"type":"done"/);
   const expired = sealSiwcProfile({ ...identity, credentials: { ...credentials, expiresAt: Date.now() - 1 } }, owner.id, clientId);
   await pool.query('UPDATE siwc_connections SET sealed_profile=$2 WHERE id=$1', [connectionId, expired]);
-  assert.equal(await generate(model, 'Act as a tutor.', turn), 'Learning');
+  assert.equal((await generate(model, 'Act as a tutor.', turn)).text, 'Learning');
   assert.equal(refreshCount, 1);
   assert.equal(inferenceCount, 2);
 
@@ -274,7 +275,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     assert.equal(inferenceCount - before, 1);
     assert.deepEqual(inferenceReasoning.at(-1), { effort: 'xhigh' });
 
-    assert.equal(await generate(model, 'Act as a tutor.', turn), 'Learning');
+    assert.equal((await generate(model, 'Act as a tutor.', turn)).text, 'Learning');
     assert.equal(inferenceReasoning.at(-1), undefined);
     const unsupported = resolveProvider({ ...selection, reasoningEffort: 'high' }, owner.id, connectionId);
     await assert.rejects(generate(unsupported, 'Act as a tutor.', turn), {
@@ -334,7 +335,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
       frame({ type: 'response.completed' }, '\r'),
     ));
     const chunks: string[] = [];
-    assert.equal(await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk)), 'Learning');
+    assert.equal((await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk))).text, 'Learning');
     assert.deepEqual(chunks, ['Learn', 'ing']);
     chunks.length = 0;
 
@@ -342,7 +343,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
       { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Internal analysis' }] },
       { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Learning' }] },
     ] } })));
-    assert.equal(await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk)), 'Learning');
+    assert.equal((await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk))).text, 'Learning');
     assert.deepEqual(chunks, ['Learning']);
     assert.equal(inferenceCount - before, 2);
   });
@@ -357,7 +358,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     inferenceResponses.push(complete, incomplete);
 
     const chunks: string[] = [];
-    assert.equal(await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk)), 'Learning');
+    assert.equal((await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk))).text, 'Learning');
     assert.deepEqual(chunks, ['Learning']);
     await assert.rejects(generate(model, 'Act as a tutor.', turn), /connection closed before the reply finished/i);
     assert.equal(inferenceCount - before, 2);
@@ -373,7 +374,9 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     inferenceResponses.push(new Response(new ReadableStream({
       pull(controller) { controller.error(new TypeError('Fixture disconnected')); },
     }), { headers: { 'Content-Type': 'text/event-stream' } }));
-    assert.equal(await generate(model, 'Act as a tutor.', turn), 'Learning');
+    const retried = await generate(model, 'Act as a tutor.', turn);
+    assert.equal(retried.text, 'Learning');
+    assert.equal(retried.retryCount, 1);
     assert.equal(inferenceCount - before, 2);
 
     before = inferenceCount;
@@ -388,6 +391,21 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     assert.equal(inferenceCount - before, 1);
     await assert.rejects(generate(model, 'Act as a tutor.', turn), /connection closed before the reply finished/i);
     assert.equal(inferenceCount - before, 2);
+  });
+
+  await t.test('distinguishes Responses refusals and filtering from an invalid tutor reply', async () => {
+    const before = inferenceCount;
+    inferenceResponses.push(
+      eventStream(frame({ type: 'response.refusal.delta', delta: 'private refusal' })),
+      eventStream(frame({ type: 'response.completed', response: { status: 'completed', output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'private refusal' }] },
+      ] } })),
+      eventStream(frame({ type: 'response.incomplete', response: { incomplete_details: { reason: 'content_filter' } } })),
+    );
+    await assert.rejects(generate(model, 'Act as a tutor.', turn), { category: 'provider_refused' });
+    await assert.rejects(generate(model, 'Act as a tutor.', turn), { category: 'provider_refused' });
+    await assert.rejects(generate(model, 'Act as a tutor.', turn), { category: 'provider_filtered' });
+    assert.equal(inferenceCount - before, 3);
   });
 
   await t.test('preserves explicit ChatGPT limits and rejects malformed replies without retrying', async () => {

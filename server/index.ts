@@ -78,7 +78,11 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
     return;
   }
   if (error instanceof HttpError || error instanceof ProviderError) {
-    res.status(error.status).json({ error: error.message });
+    res.status(error.status).json({
+      error: error.message,
+      code: error instanceof ProviderError ? error.category : error.code,
+      details: error instanceof HttpError ? error.details : undefined,
+    });
   } else if (error instanceof z.ZodError) {
     const problem = error.issues[0];
     const field = problem?.path.join('.');

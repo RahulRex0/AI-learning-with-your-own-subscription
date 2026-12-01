@@ -1,15 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { modeSchema, providerIdSchema, type Activity, type Component, type ProviderSelection } from '../shared/protocol.js';
+import { credentialSourceSchema, modeSchema, providerIdSchema, type Activity, type Component, type ProviderSelection } from '../shared/protocol.js';
 import { quizOptionsSchema, quizRunSchema, type QuizRun } from '../shared/quiz.js';
 import { rateLimit, type Account } from './auth.js';
 import { artifactFields, messageFields, pool, sessionFields, transaction } from './db.js';
 import { accountFrom, HttpError, ownedSession, uuid, type StudySession } from './http.js';
-import { completedQuizOutcome, publicArtifact, recordAssessment, type Artifact } from './learning.js';
+import { publicArtifact, recordAssessment, type Artifact } from './learning.js';
 import { getProviderCatalog, getProviderModels, ProviderError, resolveProvider, type ModelMessage } from './providers.js';
 import { requireSiwcContextApproval } from './siwc.js';
-import { isSearchAvailable, runTutor, writtenQuizPassScore } from './tutor.js';
+import { isSearchAvailable, runTutor } from './tutor.js';
+import { completedQuizOutcome, quizMasteryScore, writtenQuizPassScore } from './quiz-policy.js';
+import { learnerMessageLimit, learnerMessageTooLarge } from './tutor-context-budget.js';
+import { assertInferenceAllowed } from './inference-access.js';
+import { diagnostic } from './diagnostics.js';
 import { savedProviderSchema } from './workspace.js';
 import { beginTurn, cancelTurn, completeTurn, monitorTurn, readCompletedTurn, releaseTurn, turnStatus } from './turns.js';
 
@@ -20,7 +24,7 @@ const quizScopeSchema = z.object({
 });
 const requestSchema = z.object({
   requestId: uuid.optional(),
-  content: z.string().trim().min(1).max(16_000),
+  content: z.string().min(1).max(learnerMessageLimit).refine(content => content.trim().length > 0, 'Enter a message.'),
   mode: modeSchema.optional(),
   continueQuizId: uuid.optional(),
   answerQuizId: uuid.optional(),
@@ -45,7 +49,7 @@ function selectProvider(requested: ProviderSelection | undefined, user: Account)
   const configured = catalog.find((provider) => provider.enabled && provider.defaultModel && provider.funding === 'local')
     ?? catalog.find((provider) => provider.enabled && provider.defaultModel);
   const selection = requested ?? (stored.success ? stored.data : undefined)
-    ?? (configured ? { id: configured.id, model: configured.defaultModel } : undefined);
+    ?? (configured ? { id: configured.id, model: configured.defaultModel, credentialSource: 'instance' as const } : undefined);
   if (!selection) throw new HttpError(422, 'Connect an AI provider in Settings to start a study session.');
   return selection;
 }
@@ -174,7 +178,9 @@ async function getMaterials(userId: string, session: StudySession, ids: string[]
 }
 
 function sameTurnHash({ requestId: _id, consent: _consent, provider, ...body }: z.infer<typeof requestSchema>) {
-  const selection = provider && { id: provider.id, model: provider.model, reasoningEffort: provider.reasoningEffort };
+  const selection = provider && {
+    id: provider.id, model: provider.model, reasoningEffort: provider.reasoningEffort, credentialSource: provider.credentialSource,
+  };
   return createHash('sha256').update(JSON.stringify({ ...body, provider: selection })).digest('hex');
 }
 
@@ -184,8 +190,10 @@ conversationRoutes.post('/providers/:id/models',
   rateLimit(20, 60_000, (_req, res) => accountFrom(res).id),
   async (req, res) => {
     const id = providerIdSchema.parse(req.params.id);
-    const { apiKey } = z.object({ apiKey: apiKeySchema.optional() }).parse(req.body);
-    res.json({ models: await getProviderModels(id, apiKey, undefined, accountFrom(res).id) });
+    const { apiKey, credentialSource } = z.object({
+      apiKey: apiKeySchema.optional(), credentialSource: credentialSourceSchema.optional(),
+    }).parse(req.body);
+    res.json({ models: await getProviderModels(id, apiKey, undefined, accountFrom(res).id, credentialSource) });
   },
 );
 
@@ -214,6 +222,9 @@ conversationRoutes.post('/sessions/:id/messages',
   async (req, res) => {
     const user = accountFrom(res);
     const sessionId = uuid.parse(req.params.id);
+    if (typeof req.body?.content === 'string' && req.body.content.length > learnerMessageLimit) {
+      throw learnerMessageTooLarge({ maxCharacters: learnerMessageLimit });
+    }
     const payload = requestSchema.parse(req.body);
     const request = payload.requestId ? { id: payload.requestId, hash: sameTurnHash(payload) } : undefined;
     const token = randomUUID();
@@ -233,6 +244,15 @@ conversationRoutes.post('/sessions/:id/messages',
       const session = await ownedSession(sessionId, user.id);
       const selection = selectProvider(payload.provider, user);
       const resolved = resolveProvider(selection, user.id);
+      try {
+        await assertInferenceAllowed(resolved);
+      } catch (error) {
+        if (error instanceof HttpError) diagnostic('tutor_turn', {
+          correlationId: request?.id ?? token, provider: resolved.id, model: resolved.model,
+          errorCode: error.code, validation: 'not_run', contextBudget: 'not_run',
+        });
+        throw error;
+      }
       const chatgptConnectionId = resolved.id === 'chatgpt'
         ? await requireSiwcContextApproval(user.id, payload.chatgptConnectionId)
         : undefined;
@@ -264,18 +284,21 @@ conversationRoutes.post('/sessions/:id/messages',
       const quizRun: QuizRun | undefined = quiz?.run
         ? { ...quiz.run, number: quiz.run.number + 1 }
         : payload.quizOptions ? { id: randomUUID(), number: 1, options: payload.quizOptions } : undefined;
-      streaming = true;
-      if (!res.destroyed) {
-        res.set(streamHeaders);
-        res.flushHeaders();
-      }
       const emit = (event: object) => {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
       };
-      const heartbeat = setInterval(() => {
-        if (!res.destroyed && !res.writableEnded) res.write('\n');
-      }, 12_000);
-      heartbeat.unref();
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const startStream = () => {
+        streaming = true;
+        if (!res.destroyed) {
+          res.set(streamHeaders);
+          res.flushHeaders();
+        }
+        heartbeat = setInterval(() => {
+          if (!res.destroyed && !res.writableEnded) res.write('\n');
+        }, 12_000);
+        heartbeat.unref();
+      };
       try {
         const reply = await runTutor({
           mode,
@@ -301,7 +324,9 @@ conversationRoutes.post('/sessions/:id/messages',
             difficulty: typeof user.settings.difficulty === 'string' ? user.settings.difficulty : undefined,
             explanationDepth: typeof user.settings.explanationDepth === 'string' ? user.settings.explanationDepth : undefined,
           },
-        }, (text) => emit({ type: 'delta', text }), controller.signal);
+        }, (text) => emit({ type: 'delta', text }), controller.signal, {
+          onReady: startStream, correlationId: request?.id ?? token,
+        });
         if (controller.signal.aborted) return;
 
         const result = await transaction(async (db) => {
@@ -311,6 +336,7 @@ conversationRoutes.post('/sessions/:id/messages',
           if (!active) throw new HttpError(404, 'This study session was deleted.');
           if (controller.signal.aborted) throw controller.signal.reason;
           let answeredQuiz: Artifact | undefined;
+          let masteryScore: number | undefined;
           if (written) {
             if (!reply.assessment) throw new ProviderError('The model did not grade this answer. Try checking it again.');
             const { rows: [current] } = await db.query<{ state: Artifact['state'] }>(`
@@ -320,6 +346,8 @@ conversationRoutes.post('/sessions/:id/messages',
             const hinted = typeof current.state.hintCount === 'number' && current.state.hintCount > 0;
             const correct = reply.assessment.score >= writtenQuizPassScore;
             const done = correct || !written.run || attempts >= 3;
+            const usedSupport = hinted || attempts > 1;
+            if (done) masteryScore = quizMasteryScore(reply.assessment.score, usedSupport);
             const state = {
               done,
               correct,
@@ -327,7 +355,7 @@ conversationRoutes.post('/sessions/:id/messages',
               feedback: reply.text.slice(0, 2500),
               writtenAnswer: payload.content,
               draft: payload.content,
-              ...(written.run && done ? { quizOutcome: completedQuizOutcome(reply.assessment.score, hinted || attempts > 1) } : {}),
+              ...(written.run && done ? { quizOutcome: completedQuizOutcome(reply.assessment.score, usedSupport) } : {}),
             };
             const { rows: [saved] } = await db.query<Artifact>(`
               UPDATE artifacts SET state=state || $4::jsonb, updated_at=now()
@@ -341,9 +369,9 @@ conversationRoutes.post('/sessions/:id/messages',
             [session.id, user.id, payload.content],
           );
           const { rows: [assistantMessage] } = await db.query(
-            `INSERT INTO messages(session_id,user_id,role,content,activity,provider,model)
-              VALUES($1,$2,'assistant',$3,$4,$5,$6) RETURNING ${messageFields}`,
-            [session.id, user.id, reply.text, reply.activity, resolved.id, resolved.model],
+            `INSERT INTO messages(session_id,user_id,role,content,activity,provider,model,prompt_version,interaction_intent)
+              VALUES($1,$2,'assistant',$3,$4,$5,$6,$7,$8) RETURNING ${messageFields}`,
+            [session.id, user.id, reply.text, reply.activity, resolved.id, resolved.model, reply.promptVersion, reply.intent],
           );
           const artifacts: Artifact[] = [];
           let continuedQuiz: Artifact | undefined;
@@ -364,8 +392,8 @@ conversationRoutes.post('/sessions/:id/messages',
             }
             artifacts.push(publicArtifact(artifact));
           }
-          if (reply.assessment && (!written?.run || answeredQuiz?.state.done === true) && !session.temporary && user.settings.memoryEnabled !== false) {
-            await recordAssessment(db, user.id, active.project_id, written ? 'quiz' : 'tutor', written?.id ?? assistantMessage.id, reply.assessment);
+          if (written && reply.intent === 'grade' && reply.assessment && masteryScore !== undefined && !session.temporary && user.settings.memoryEnabled !== false) {
+            await recordAssessment(db, user.id, active.project_id, 'quiz', written.id, { ...reply.assessment, score: masteryScore });
           }
           const title = payload.content.replace(/\s+/g, ' ').slice(0, 64);
           const { rows: [updated] } = await db.query<StudySession>(
@@ -382,12 +410,14 @@ conversationRoutes.post('/sessions/:id/messages',
         emit({ type: 'done', ...result, notice: reply.notice });
       } catch (error) {
         if (controller.signal.aborted) return;
+        if (!streaming) throw error;
         const known = error instanceof HttpError || error instanceof ProviderError;
+        const code = error instanceof HttpError ? error.code : error instanceof ProviderError ? error.category : undefined;
         if (!known && !(error instanceof Error && error.name === 'TimeoutError')) {
           console.error('Tutor request failed', error instanceof Error ? error.name : 'UnknownError');
         }
         emit({
-          type: 'error',
+          type: 'error', code, details: error instanceof HttpError ? error.details : undefined,
           error: known ? error.message : error instanceof Error && error.name === 'TimeoutError'
             ? 'The model took too long to respond. Try again or choose a faster model.'
             : 'The tutor request could not be completed. Please try again.',

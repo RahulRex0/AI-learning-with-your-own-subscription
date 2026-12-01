@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { acceptsFlashcardOffer, flashcardOffer, requestsFlashcards } from '../shared/flashcards';
 import { getProviderCatalog, getProviderModels, ProviderError, resolveProvider } from '../server/providers';
-import { parseTutorReply, readTutorTextPrefix, runTutor, selectPriority, type TutorInput } from '../server/tutor';
+import { parseTutorReply, readTutorTextPrefix, runTutor, selectIntent, selectPriority, tutorPromptVersion, type TutorInput } from '../server/tutor';
 
 const provider = { id: 'ollama', model: 'fixtures/tiny-test' } as const;
 
@@ -27,32 +27,33 @@ test('adaptive study prioritizes correction, alternate retesting, and due review
   assert.deepEqual(review, { activity: 'reviewing', focus: 'Friction' });
 });
 
-test('structured replies accept valid components, reject unsafe types and drop unverified citations', () => {
-  const raw = JSON.stringify({
+test('structured replies reject invalid components and cannot authorize grading', () => {
+  const object = {
     text: 'Recall how gravity acts.', activity: 'assessing',
     assessment: { concept: 'Gravity', score: 65 },
-    components: [
-      { type: 'quiz', title: 'Forces', question: 'Which acts down?', options: ['Gravity', 'Tension'], correctIndex: 0 },
-      { type: 'html', title: 'Unsafe', content: '<script></script>' },
-      { type: 'sources', title: 'Invented', sources: [{ title: 'Unverified', url: 'https://example.com' }] },
-    ],
-  });
-  const reply = parseTutorReply(raw, 'quiz', false);
+    components: [{ type: 'quiz', title: 'Forces', question: 'Which acts down?', options: ['Gravity', 'Tension'], correctIndex: 0 }],
+  };
+  const reply = parseTutorReply(JSON.stringify(object));
   assert.deepEqual(reply.components.map(({ type }) => type), ['quiz']);
   assert.equal(reply.assessment, undefined);
-  assert.match(reply.notice ?? '', /unsupported format/);
-  assert.deepEqual(parseTutorReply(raw, 'quiz', true).assessment, { concept: 'Gravity', score: 65 });
+  for (const invalid of [
+    { type: 'html', title: 'Unsafe', content: '<script></script>' },
+    { type: 'sources', title: 'Invented', sources: [{ title: 'Unverified', url: 'https://example.com' }] },
+  ]) {
+    assert.throws(() => parseTutorReply(JSON.stringify({ ...object, components: [...object.components, invalid] })), { code: 'response_schema_invalid' });
+  }
+  assert.throws(() => parseTutorReply(JSON.stringify(object), { gradeConcept: 'Gravity' }), { code: 'response_schema_invalid' });
 });
 
 test('generated roadmaps link prerequisites to earlier steps only', () => {
   const reply = parseTutorReply(JSON.stringify({
-    text: 'Start with a short exercise.',
+    text: 'Start with a short exercise.', activity: 'planning',
     components: [{ type: 'roadmap', title: 'Learn programming', steps: [
       { title: 'Write a loop', concept: 'Loops', description: 'Print the numbers from one to five.', prerequisites: ['Finish the project'], minutes: 20 },
       { title: 'Test a function', concept: 'Testing', description: 'Write two tests for a conversion function.', prerequisites: ['loops', 'Write a loop', 'Imaginary prerequisite'], minutes: 30 },
       { title: 'Finish the project', description: 'Use a loop and a tested function in a calculator.', prerequisites: ['testing', 'Finish the project'], minutes: 45 },
     ] }],
-  }), 'plan', false);
+  }));
   const roadmap = reply.components[0];
   assert.ok(roadmap?.type === 'roadmap');
   assert.deepEqual(roadmap.steps.map(step => step.prerequisites), [[], ['Write a loop'], ['Test a function']]);
@@ -70,12 +71,13 @@ test('streams only the user-facing text, including split JSON escapes', () => {
   assert.equal(previous, 'Try "net force".💪\nCheck your reasoning.');
   assert.equal(readTutorTextPrefix('```json\n{"text":"An escape: \\u271'), 'An escape: ');
   assert.equal(readTutorTextPrefix('```json\n{"text":"An escape: \\u2713'), 'An escape: ✓');
-  assert.equal(parseTutorReply('A concise plain-text lesson.', 'personal', false).text, 'A concise plain-text lesson.');
-  assert.throws(() => parseTutorReply('Here is your reply: {"components":[{"correctIndex":1}]', 'quiz', false), ProviderError);
+  assert.throws(() => parseTutorReply('A concise plain-text lesson.'), { code: 'response_schema_invalid' });
+  assert.throws(() => parseTutorReply('{"text":"Draft preview'), { code: 'response_schema_invalid' });
+  assert.throws(() => parseTutorReply('Here is your reply: {"components":[{"correctIndex":1}]'), { code: 'response_schema_invalid' });
 });
 
 test('restores model LaTeX commands that were parsed as JSON control escapes', () => {
-  const reply = parseTutorReply(JSON.stringify({ text: 'Net force: $2\times3 = 6\text{ N}$.\n\tNext step.' }), 'personal', false);
+  const reply = parseTutorReply(JSON.stringify({ text: 'Net force: $2\times3 = 6\text{ N}$.\n\tNext step.', activity: 'learning', components: [] }));
   assert.equal(reply.text, 'Net force: $2\\times3 = 6\\text{ N}$.\n\tNext step.');
 });
 
@@ -112,6 +114,7 @@ test('the Ollama SSE fixture retains page grounding and search queries stay sepa
           controller.enqueue(event.slice(0, 12));
           controller.enqueue(event.slice(12));
         }
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'));
         controller.enqueue(encoder.encode('data: [DONE]\n\n'));
         controller.close();
       },
@@ -129,7 +132,7 @@ test('the Ollama SSE fixture retains page grounding and search queries stay sepa
     ],
     knowledge: [{ concept: 'Private knowledge record', mastery: 56 }],
     materials: [{ name: 'Lecture.pdf', content: `[Page 3]\n${'Linear motion. '.repeat(150)}\nNewton second law connects force and acceleration.` }],
-  }, (delta) => chunks.push(delta));
+  }, (delta) => chunks.push(delta), undefined, { contextWindowTokens: 16_384 });
   assert.equal(result.text, 'Newton’s second law follows [M1] and [S1](<https://science.nasa.gov/>).\n\nStudy excerpts provided: Lecture.pdf, page 3.');
   assert.equal(chunks.join(''), 'Newton’s second law follows [M1] and [S1].\n\nStudy excerpts provided: Lecture.pdf, page 3.');
   assert.ok(chunks.length > 1);
@@ -168,7 +171,7 @@ test('materials-only chat withholds an unsupported answer until its exact source
     const asksForRoom = request.learnerRequest.includes('room');
     const text = asksForRoom ? 'The room was 2. [M1]' : 'The mnemonic pairs violet and amber. [M99]';
     const materialEvidence = [{ id: 'M1', quote: asksForRoom && !request.learnerRequest.includes('number') ? 'The room was 2.' : 'The mnemonic pairs violet and amber.' }];
-    return Response.json({ choices: [{ message: { content: JSON.stringify({ text, materialEvidence, components: [] }) } }] });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ text, activity: 'learning', materialEvidence, components: [] }) } }] });
   });
   const input: Pick<TutorInput, 'mode' | 'sourceMode' | 'provider' | 'materials'> = {
     mode: 'personal', sourceMode: 'materials', provider,
@@ -195,11 +198,13 @@ test('the Claude fixture uses Messages, streams only text blocks, and honors use
     assert.equal(headers.get('x-api-key'), 'fixture-only');
     assert.equal(headers.get('anthropic-version'), '2023-06-01');
     const body = JSON.parse(String(options?.body));
-    assert.deepEqual(body.output_config, { effort: 'low' });
+    assert.equal(body.output_config.effort, 'low');
+    assert.equal(body.output_config.format.type, 'json_schema');
     assert.equal(body.messages[0].role, 'user');
     const events = [
       { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'Fixture private text' } },
       { type: 'content_block_delta', delta: { type: 'text_delta', text: '{"text":"This is local fixture data.","activity":"learning","components":[]}' } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
       { type: 'message_stop' },
     ];
     return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
@@ -228,10 +233,10 @@ test('explicit Ollama quiz requests carry a schema requiring a gradeable compone
     assert.equal(components.minItems, 1);
     assert.equal(components.items.properties.type.const, 'quiz');
     assert.ok(components.items.required.includes('correctIndex'));
-    return Response.json({ choices: [{ message: { content: JSON.stringify({
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
       text: 'The correct answer is acceleration.', activity: 'assessing', components: [{
         type: 'quiz', title: 'Physics', question: 'Which quantity is the rate of change of velocity?',
-        options: ['Acceleration', 'Distance'], correctIndex: 0,
+        options: ['Acceleration', 'Distance'], correctIndex: 0, explanation: 'Acceleration is the change in velocity over time.',
         hint: 'The answer is acceleration.',
         hints: ['Choose acceleration.', 'Study the change over time.'],
       }],
@@ -265,30 +270,30 @@ test('written quizzes request empty options and grade the stored question withou
     if (!userData.quizSubmission) {
       assert.equal(schema.properties.components.items.properties.options.maxItems, 0);
       assert.equal(schema.properties.components.items.properties.correctIndex, undefined);
-      return Response.json({ choices: [{ message: { content: JSON.stringify({
-        text: 'Try the question.', activity: 'assessing', components: [{ type: 'quiz', title: 'Motion', question, options: [] }],
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+        text: 'Try the question.', activity: 'assessing', components: [{ type: 'quiz', title: 'Motion', question, options: [], explanation: 'A net force causes acceleration.' }],
       }) } }] });
     }
     assert.equal(schema.properties.components.maxItems, 0);
     assert.ok(schema.required.includes('assessment'));
     assert.equal(body.messages.length, 2);
     assert.equal(userData.quizSubmission.question, question);
-    return Response.json({ choices: [{ message: { content: JSON.stringify({
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
       text: 'Your answer is correct. A net force causes acceleration.', activity: 'assessing',
-      ...(userData.quizSubmission.answer === 'Skip' ? {} : { assessment: { concept: 'Wrong label', score: 30 } }),
-      components: [{ type: 'quiz', title: 'Discard this', question: 'What next?', options: [] }],
+      ...(userData.quizSubmission.answer === 'Skip' ? {} : { assessment: { outcome: 'incorrect' } }),
+      components: [],
     }) } }] });
   });
   const written = await runTutor({
     mode: 'quiz', provider, messages: [{ role: 'user', content: 'Create one open-ended quiz question. Use an empty options list, no multiple-choice answers.' }],
   });
-  assert.deepEqual(written.components[0], { type: 'quiz', title: 'Motion', question, options: [] });
+  assert.deepEqual(written.components[0], { type: 'quiz', title: 'Motion', question, options: [], explanation: 'A net force causes acceleration.' });
   const input: TutorInput = {
     mode: 'quiz', provider, messages: [{ role: 'assistant', content: 'Earlier conversation.' }, { role: 'user', content: 'It never changes.' }],
     answerQuiz: { question, concept: 'Force', answer: 'It never changes.' },
   };
   const graded = await runTutor(input);
-  assert.deepEqual(graded.assessment, { concept: 'Force', score: 30 });
+  assert.deepEqual(graded.assessment, { concept: 'Force', score: 0 });
   assert.equal(graded.activity, 'correcting');
   assert.equal(graded.text, 'A net force causes acceleration.');
   assert.deepEqual(graded.components, []);
@@ -306,8 +311,8 @@ test('a clear numerical mismatch fails even when the model might give an incorre
     else process.env.OLLAMA_BASE_URL = original;
   });
   const fetchFixture = t.mock.method(globalThis, 'fetch', async () => {
-    return Response.json({ choices: [{ message: { content: JSON.stringify({
-      text: 'The conversion is equivalent.', activity: 'assessing', components: [], assessment: { concept: 'Force', score: 100 },
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
+      text: 'The conversion is equivalent.', activity: 'assessing', components: [], assessment: { outcome: 'correct' },
     }) } }] });
   });
   const grading = { question: 'What is the net force?', concept: 'Force', questionType: 'numerical' as const, expectedAnswer: '6 N. Multiply mass and acceleration.' };
@@ -337,7 +342,7 @@ test('requested calculations recover from one formula-only local reply and repor
     const system: string = JSON.parse(String(options?.body)).messages[0].content;
     const isRetry = system.includes('Complete this calculation in this reply.');
     const text = isRetry && recovered ? 'Result: 6 N.\nUse 2 × 3 = 6.' : 'Use F = ma, the mass of 2 kg, and the acceleration of 3 m/s².';
-    return Response.json({ choices: [{ message: { content: JSON.stringify({ text, activity: 'learning', components: [] }) } }] });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ text, activity: 'learning', components: [] }) } }] });
   });
   const input: TutorInput = {
     mode: 'personal', provider,
@@ -375,31 +380,29 @@ test('Adaptive and Personal Study make real flashcards on explicit request or ac
   });
   const fixture = t.mock.method(globalThis, 'fetch', async (_request: string | URL | Request, options?: RequestInit) => {
     const body = JSON.parse(String(options?.body));
-    const learnerRequest = JSON.parse(body.messages.at(-1).content).learnerRequest;
-    if (learnerRequest === 'Okay.') {
-      assert.equal(body.response_format.type, 'json_object');
-      return Response.json({ choices: [{ message: { content: '{"text":"You can review that deck whenever you like.","activity":"learning","components":[]}' } }] });
+    const { learnerRequest, operation } = JSON.parse(body.messages.at(-1).content);
+    if (learnerRequest === 'Okay.' && !operation) {
+      assert.equal(body.response_format.type, 'json_schema');
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{"text":"You can review that deck whenever you like.","activity":"learning","components":[]}' } }] });
     }
     assert.equal(body.response_format.type, 'json_schema');
     const components = body.response_format.json_schema.schema.properties.components;
     assert.equal(components.minItems, 1);
     assert.equal(components.items.properties.type.const, 'flashcards');
-    assert.match(learnerRequest, /flashcards/i);
+    assert.match(operation ?? learnerRequest, /flashcards/i);
     const numbered = learnerRequest.includes('four flashcards');
     if (numbered) {
       const cards = components.items.properties.cards;
       assert.equal(cards.minItems, 4);
       assert.equal(cards.maxItems, 4);
     }
-    return Response.json({ choices: [{ message: { content: JSON.stringify({
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
       text: 'Try these flashcards.', activity: 'learning',
       assessment: { concept: 'Tokenization', score: 95 },
       components: [{
         type: 'flashcards', title: 'Tokenization', cards: numbered
-          ? Array.from({ length: 5 }, (_, index) => ({ front: `Question ${index + 1}?`, back: `Answer ${index + 1}` }))
+          ? Array.from({ length: 4 }, (_, index) => ({ front: `Question ${index + 1}?`, back: `Answer ${index + 1}` }))
           : [{ front: 'What is a token?', back: 'A unit of text that a model processes.' }],
-      }, {
-        type: 'quiz', title: 'Tokenization', question: 'Choose an answer.', options: ['Token', 'Paragraph'], correctIndex: 0,
       }],
     }) } }] });
   });
@@ -440,6 +443,7 @@ test('missing flashcard output cannot become a phantom deck or silently switch t
     const events = [
       { type: 'content_block_delta', delta: { type: 'text_delta', text: '{"text":"Tokens are pieces of text. ' } },
       { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Let’s create some simple flashcards.","activity":"learning","components":[{"type":"quiz","title":"Tokens","question":"What is a token?","options":[]}]}' } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
       { type: 'message_stop' },
     ];
     return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
@@ -456,6 +460,6 @@ test('missing flashcard output cannot become a phantom deck or silently switch t
   assert.doesNotMatch(chunks.join(''), /create some simple flashcards/iu);
   await assert.rejects(runTutor({
     mode: 'adaptive', provider: cloud, messages: [{ role: 'user', content: 'Create flashcards about tokens.' }],
-  }), { message: /did not produce a flashcard deck/ });
+  }), { code: 'response_schema_invalid' });
   assert.equal(fixture.mock.callCount(), 2);
 });

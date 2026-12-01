@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { ArrowUp, BrainCircuit, ChevronDown, Cpu, Globe2, Paperclip, Square, X } from 'lucide-react'
-import type { ProviderInfo, ReasoningEffort } from '../shared/protocol'
+import { learnerMessageLimit, type ProviderInfo, type ReasoningEffort } from '../shared/protocol'
 import type { QuizOptions } from '../shared/quiz'
 import { isStudyFile, studyFileAccept, studyFileFormat, studyFileTypes } from '../shared/uploads'
 import type { Material } from './api'
@@ -84,7 +84,7 @@ export function Composer(props: Props) {
           {props.files.map((file, index) => <FileChip file={file} key={`${file.name}-${index}`} disabled={locked} remove={() => props.setFiles(props.files.filter((_, i) => i !== index))} />)}
           {props.linkedMaterials.map(file => <span className="file-chip" key={file.id}><Paperclip size={13} /><span>{file.name}</span><button type="button" disabled={locked} title={`Remove ${file.name}`} aria-label={`Remove ${file.name}`} onClick={() => props.removeLinked(file.id)}><X size={14} /></button></span>)}
         </div>}
-        <textarea ref={messageField} rows={2} aria-label="Message your tutor" disabled={props.loading} readOnly={props.busy} value={props.value} placeholder={props.placeholder} onChange={event => props.setValue(event.target.value)} maxLength={12000} onKeyDown={event => {
+        <textarea ref={messageField} rows={2} aria-label="Message your tutor" disabled={props.loading} readOnly={props.busy} value={props.value} placeholder={props.placeholder} onChange={event => props.setValue(event.target.value)} maxLength={learnerMessageLimit} onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault()
             requestSend()

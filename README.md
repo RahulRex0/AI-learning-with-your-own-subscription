@@ -43,7 +43,7 @@ For a production build, run `npm run build` followed by `npm start`, then open [
 
 ## Connect an AI provider
 
-Open Settings and choose a provider and model. Cloud APIs use a provider API key or an instance-managed key. When a provider offers free API usage, its terms and model availability apply. All Study AI features are free to use.
+Open Settings and choose a provider and model. A learner can supply their own API key for the built-in cloud providers. Server-managed keys and endpoints require a registered-account grant on a public installation. When a provider offers free API usage, its terms and model availability apply. [Configure inference access](docs/deployment.md#instance-funded-inference)
 
 | Provider | Instance configuration |
 | --- | --- |
@@ -66,9 +66,10 @@ ollama pull gemma3:4b
 ```dotenv
 OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
 OLLAMA_MODEL=gemma3:4b
+STUDY_TRUSTED_LOCAL_INFERENCE=true
 ```
 
-For LM Studio, start its local API server and configure its URL, such as `http://127.0.0.1:1234/v1`, with the installed model ID. When Study AI runs in Docker, these URLs must resolve from inside the container. On Docker Desktop, a host service reachable by containers can use `host.docker.internal`. An inference service in the same private Compose network can use its service name.
+For LM Studio, start its local API server and configure its URL, such as `http://127.0.0.1:1234/v1`, with the installed model ID. Trusted-local mode is for a native loopback installation. When Study AI runs in Docker, grant a registered account access and use a URL that resolves from inside the container. On Docker Desktop, a host service reachable by containers can use `host.docker.internal`. An inference service in the same private Compose network can use its service name.
 
 Personal Study uses guided questions, layered explanations, and checks for understanding. Its references are the product brief and OpenAI’s public Study Mode documentation. Access to the private @Study experience was unavailable. [Using Study Mode in ChatGPT](https://help.openai.com/en/articles/11780217-using-study-mode-in-chatgpt)
 
