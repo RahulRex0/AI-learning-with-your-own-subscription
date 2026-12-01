@@ -1,0 +1,326 @@
+import { randomUUID } from 'node:crypto';
+import { expect, test } from '@playwright/test';
+
+const editor = page => page.getByRole('textbox', { name: 'Message your tutor' });
+const button = (within, name) => within.getByRole('button', { name, exact: true });
+const currentSession = page => new URL(page.url()).searchParams.get('session');
+const fixtureReply = 'The fixture tutor answered your question.';
+const isTurn = /\/api\/sessions\/[^/]+\/messages$/u;
+const isRecovery = /\/api\/sessions\/[^/]+\/turns\/[^/]+$/u;
+const isWorkspace = /\/api\/workspace(?:\?.*)?$/u;
+
+async function openStudy(page, path = '/') {
+  await page.goto(path);
+  await expect(button(page, 'Settings')).toBeEnabled();
+}
+
+async function submit(page, text) {
+  await editor(page).fill(text);
+  await button(page, 'Send message').click();
+}
+
+async function sessionDetail(page) {
+  const id = currentSession(page);
+  expect(id).toBeTruthy();
+  const response = await page.request.get('/api/sessions/' + id);
+  expect(response.ok()).toBe(true);
+  return response.json();
+}
+
+test.beforeEach(async ({ page, baseURL }) => {
+  // Block outbound browser traffic. The real API also runs with only the loopback fixture provider.
+  await page.context().route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
+});
+
+test('mobile composer waits for the workspace, restores a draft, and can send it', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let allowWorkspace;
+  const ready = new Promise(resolve => { allowWorkspace = resolve; });
+  await page.route(isWorkspace, async route => {
+    await ready;
+    await route.continue();
+  });
+  await page.goto('/');
+  try {
+    await expect(editor(page)).toBeDisabled();
+    await expect(button(page, 'Attach')).toBeDisabled();
+  } finally {
+    allowWorkspace();
+  }
+  await expect(editor(page)).toBeEnabled();
+  await expect(button(page, 'Attach')).toBeEnabled();
+  await editor(page).fill('An unsent study draft');
+  await page.reload();
+  await expect(editor(page)).toHaveValue('An unsent study draft');
+  const send = button(page, 'Send message');
+  const rect = await send.boundingBox();
+  expect(rect?.x ?? -1).toBeGreaterThanOrEqual(0);
+  expect(rect ? rect.x + rect.width : Infinity).toBeLessThanOrEqual(390);
+  await send.click();
+  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+});
+
+test('a project keeps its session and attachment, the library previews it, and appearance survives reload', async ({ page }) => {
+  await openStudy(page);
+  await button(page, 'Settings').click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  await settings.getByLabel('Appearance').selectOption('dark');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await button(settings, 'Close dialog').click();
+
+  await button(page, 'Create project').click();
+  const project = page.getByRole('dialog');
+  await project.getByRole('textbox', { name: 'Project name' }).fill('Browser study project');
+  await button(project, 'Create project').click();
+  await expect(page.getByRole('heading', { name: 'Browser study project' })).toBeVisible();
+  await button(page, 'New session').click();
+  const filename = 'project-notes.txt';
+  const excerpt = 'A Python list is an ordered collection.';
+  await page.locator('input[type=file]').setInputFiles({ name: filename, mimeType: 'text/plain', buffer: Buffer.from(excerpt) });
+  await submit(page, 'Study the project notes.');
+  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  const id = currentSession(page);
+  const detail = await sessionDetail(page);
+  expect(detail.session.projectId).toBeTruthy();
+  expect(detail.materials).toHaveLength(1);
+  expect(detail.materials[0]).toMatchObject({ name: filename, sessionId: id, projectId: detail.session.projectId });
+
+  await button(page, 'Study library').click();
+  await page.getByRole('button', { name: /project-notes\.txt/u }).click();
+  await expect(page.getByRole('region', { name: 'Study material' }).getByText(excerpt)).toBeVisible();
+  await openStudy(page, '/?session=' + id);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  expect((await sessionDetail(page)).session.projectId).toBe(detail.session.projectId);
+});
+
+test('accepting the tutor’s flashcard offer saves an interactive deck in the same conversation', async ({ page }) => {
+  await openStudy(page);
+  await submit(page, 'Teach me Python list basics');
+  await expect(page.getByText(/Would you like me to make four flashcards\?/)).toBeVisible();
+  const originalSession = currentSession(page);
+
+  await submit(page, 'Yes, please');
+  const deck = page.getByRole('region', { name: 'Flashcards' });
+  await deck.getByRole('button', { name: /Reveal answer/u }).click();
+  await expect(button(deck, 'Good')).toBeVisible();
+  await button(deck, 'Good').click();
+  await expect(deck.getByText('Card 2 of 4')).toBeVisible();
+  const detail = await sessionDetail(page);
+  const saved = detail.artifacts.find(artifact => artifact.component.type === 'flashcards');
+  expect(saved?.component.cards).toHaveLength(4);
+  expect(currentSession(page)).toBe(originalSession);
+
+  await page.reload();
+  await page.getByRole('button', { name: /Python list flashcards/u }).click();
+  await expect(deck.getByRole('button', { name: /Show question|Reveal answer/u })).toBeVisible();
+  expect((await sessionDetail(page)).artifacts.some(artifact => artifact.id === saved.id)).toBe(true);
+});
+
+test('Next question keeps a fixed-length quiz in its original session and reopens the saved question', async ({ page }) => {
+  await openStudy(page);
+  await button(page, 'Quiz').click();
+  await page.getByText('Quiz options', { exact: true }).click();
+  await page.getByLabel('Quiz difficulty').selectOption('beginner');
+  await page.getByLabel('Question type').selectOption('multiple-choice');
+  await page.getByLabel('Quiz length').selectOption('3');
+  await submit(page, 'Create a beginner quiz about Python lists.');
+
+  const quiz = page.getByRole('region', { name: 'Knowledge check' });
+  const questionsSeen = [];
+  await expect(quiz.getByText('Question 1 of 3')).toBeVisible();
+  const originalSession = currentSession(page);
+  expect(originalSession).toBeTruthy();
+
+  for (let index = 1; index <= 3; index++) {
+    await expect(quiz.getByText('Question ' + index + ' of 3')).toBeVisible();
+    const question = await quiz.locator('.lw-quiz-question').innerText();
+    expect(questionsSeen).not.toContain(question);
+    questionsSeen.push(question);
+    await expect(quiz.getByRole('radio')).toHaveCount(3);
+    await quiz.getByRole('radio').first().check();
+    await button(quiz, 'Check answer').click();
+    if (index === 3) break;
+    await button(quiz, 'Next question').click();
+    await expect(quiz.getByText('Question ' + (index + 1) + ' of 3')).toBeVisible();
+    expect(currentSession(page)).toBe(originalSession);
+  }
+
+  await button(quiz, 'View quiz results').click();
+  await expect(quiz.getByRole('region', { name: 'Quiz results' }).getByText('3 questions completed')).toBeVisible();
+  await page.reload();
+  await expect(quiz.getByText('Question 3 of 3')).toBeVisible();
+  const workspace = await (await page.request.get('/api/workspace')).json();
+  expect(workspace.sessions.map(session => session.id)).toEqual([originalSession]);
+  expect(workspace.artifacts.filter(artifact => artifact.component.type === 'quiz')).toHaveLength(3);
+});
+
+test('retrying an interrupted turn after refresh keeps the draft, attachment and request ID', async ({ page }) => {
+  const requests = [];
+  let uploads = 0;
+  await page.route(isTurn, async route => {
+    if (route.request().method() === 'POST') requests.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  await page.route('**/api/materials', async route => {
+    if (route.request().method() === 'POST') uploads++;
+    await route.continue();
+  });
+  await openStudy(page);
+  const prompt = 'Retry browser fixture ' + randomUUID();
+  const filename = 'retry-notes.txt';
+  await page.locator('input[type=file]').setInputFiles({
+    name: filename, mimeType: 'text/plain', buffer: Buffer.from('Notes about Python lists.'),
+  });
+  await submit(page, prompt);
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
+  await expect(button(page, 'Send message')).toBeEnabled();
+  expect(requests).toHaveLength(1);
+  const id = currentSession(page);
+  expect(id).toBeTruthy();
+
+  await page.reload();
+  await expect(editor(page)).toHaveValue(prompt);
+  await expect(button(page, 'Remove ' + filename)).toBeVisible();
+  await button(page, 'Send message').click();
+  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  expect(currentSession(page)).toBe(id);
+  expect(requests).toHaveLength(2);
+  expect(requests[0].requestId).toMatch(/^[0-9a-f-]{36}$/u);
+  expect(requests[1].requestId).toBe(requests[0].requestId);
+  expect(requests[1].materialIds).toEqual(requests[0].materialIds);
+  expect(uploads).toBe(1);
+  const detail = await sessionDetail(page);
+  expect(detail.messages.map(message => message.content)).toEqual([prompt, fixtureReply]);
+  expect(detail.materials.map(material => material.name)).toEqual([filename]);
+});
+
+test('refresh recovers a new session whose create response was lost', async ({ page }) => {
+  const creations = [];
+  await page.route('**/api/sessions', async route => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    const payload = route.request().postDataJSON();
+    const persisted = await route.fetch();
+    expect(persisted.ok()).toBe(true);
+    const session = await persisted.json();
+    creations.push({ session, payload });
+    await route.abort('connectionreset');
+  });
+  await openStudy(page);
+  const prompt = 'Recover the new browser session';
+  await submit(page, prompt);
+  await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
+  expect(creations).toHaveLength(1);
+  expect(creations[0].session.id).toBe(creations[0].payload.clientSessionId);
+  await page.reload();
+  await expect(editor(page)).toHaveValue(prompt);
+  await button(page, 'Send message').click();
+  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  expect(currentSession(page)).toBe(creations[0].session.id);
+  expect(creations).toHaveLength(1);
+  const workspace = await (await page.request.get('/api/workspace')).json();
+  expect(workspace.sessions.map(session => session.id)).toEqual([creations[0].session.id]);
+});
+
+test('recovery reads the committed turn when the browser loses the final stream event', async ({ page }) => {
+  const requests = [];
+  const statusUrls = [];
+  await page.route(isRecovery, async route => {
+    if (route.request().method() === 'GET') statusUrls.push(route.request().url());
+    await route.continue();
+  });
+  await page.route(isTurn, async route => {
+    requests.push(route.request().postDataJSON());
+    const committed = await route.fetch();
+    const events = await committed.text();
+    expect(events).toContain('"type":"done"');
+    // The saved answer reaches the app only through turn reconciliation.
+    await route.fulfill({
+      status: 200, contentType: 'application/x-ndjson',
+      body: JSON.stringify({ type: 'delta', text: 'An incomplete stream.' }) + '\n',
+    });
+  });
+  await openStudy(page);
+  const prompt = 'Recover a saved browser turn';
+  await submit(page, prompt);
+  await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
+  await expect(editor(page)).toHaveValue('');
+  expect(requests).toHaveLength(1);
+  expect(statusUrls.some(url => url.endsWith('/turns/' + requests[0].requestId))).toBe(true);
+  expect((await sessionDetail(page)).messages.map(message => message.content)).toEqual([prompt, fixtureReply]);
+  await page.reload();
+  await expect(page.getByText(fixtureReply, { exact: true })).toHaveCount(1);
+  expect(requests).toHaveLength(1);
+});
+
+test('ChatGPT plan consent is one-time and each request uses the selected reasoning effort', async ({ page }) => {
+  const model = 'gpt-6.2-sol';
+  const connectionId = randomUUID();
+  const effortOptions = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  const capabilities = {
+    text: true, streaming: true, structuredOutputs: 'validated', reasoningEffort: true, reasoningEfforts: effortOptions,
+    defaultReasoningEffort: 'low', studyContextCharacters: 16_000,
+  };
+  const requests = [];
+  const approvals = [];
+  let granted = false;
+
+  // Fake account approval and cloud inference here. Test the real OAuth adapter separately in siwc.test.ts.
+  await page.route(isWorkspace, async route => {
+    const response = await route.fetch();
+    const workspace = await response.json();
+    workspace.providers = [{
+      id: 'chatgpt', name: 'ChatGPT plan', enabled: true, requiresKey: false, acceptsUserKey: false, funding: 'chatgpt-plan',
+      defaultModel: model, models: [model], modelNames: { [model]: 'GPT-6.2-Sol' }, capabilities, modelCapabilities: { [model]: capabilities },
+      chatgptApproval: { connectionId, granted },
+    }];
+    workspace.settings.provider = { id: 'chatgpt', model };
+    await route.fulfill({ response, json: workspace });
+  });
+  await page.route('**/api/siwc/approval', async route => {
+    approvals.push(route.request().postDataJSON());
+    granted = true;
+    await route.fulfill({ status: 204 });
+  });
+  await page.route(isTurn, async route => {
+    const payload = route.request().postDataJSON();
+    requests.push(payload);
+    const id = new URL(route.request().url()).pathname.split('/').at(-2);
+    const side = await page.request.get('/api/sessions/' + id);
+    const { session } = await side.json();
+    const createdAt = new Date().toISOString();
+    const text = 'ChatGPT fixture answer ' + requests.length;
+    const userMessage = { id: randomUUID(), role: 'user', content: payload.content, createdAt };
+    const assistantMessage = { id: randomUUID(), role: 'assistant', content: text, createdAt, provider: 'chatgpt', model };
+    const events = [
+      { type: 'delta', text },
+      { type: 'done', session, userMessage, assistantMessage, artifacts: [] },
+    ];
+    await route.fulfill({ contentType: 'application/x-ndjson', body: events.map(event => JSON.stringify(event)).join('\n') + '\n' });
+  });
+
+  await openStudy(page);
+  const effort = page.getByRole('combobox', { name: 'Reasoning effort' });
+  await expect(effort).toHaveValue('');
+  expect(await effort.locator('option').evaluateAll(options => options.map(option => option.value))).toEqual(['', ...effortOptions]);
+  await effort.selectOption('xhigh');
+  await submit(page, 'Practice with the ChatGPT fixture.');
+  const approval = page.getByRole('dialog', { name: 'Allow ChatGPT study requests' });
+  await expect(approval).toBeVisible();
+  expect(requests).toHaveLength(0);
+  await button(approval, 'Allow and continue').click();
+  await expect(approval).toBeHidden();
+  await expect(page.getByText('Using ChatGPT plan')).toBeVisible();
+  await expect(editor(page)).toHaveValue('Practice with the ChatGPT fixture.');
+  await button(page, 'Send message').click();
+  await expect(page.getByText('ChatGPT fixture answer 1', { exact: true })).toBeVisible();
+  await effort.selectOption('');
+  await submit(page, 'A second ChatGPT fixture prompt.');
+  await expect(page.getByText('ChatGPT fixture answer 2', { exact: true })).toBeVisible();
+  expect(approvals).toEqual([{ connectionId, approved: true }]);
+  expect(requests.map(payload => payload.chatgptConnectionId)).toEqual([connectionId, connectionId]);
+  expect(requests.map(payload => payload.provider.reasoningEffort)).toEqual(['xhigh', undefined]);
+});

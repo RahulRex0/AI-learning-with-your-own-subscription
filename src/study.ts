@@ -1,0 +1,40 @@
+import { BookOpen, BrainCircuit, Code2, FlaskConical, HeartPulse, Layers, Map as MapIcon, Target } from 'lucide-react'
+import type { Mode } from '../shared/protocol'
+import type { Workspace } from './api'
+
+export const modeInfo = {
+  adaptive: { label: 'Adaptive Study', icon: BrainCircuit, heading: 'What would you like to master?', description: 'Start with a goal or a question. Your tutor will find the right place to begin.', placeholder: 'Tell me what you want to learn…' },
+  personal: { label: 'Personal Study', icon: BookOpen, heading: 'What would you like to learn?', description: 'Get an explanation, work through an example, or think it through with your tutor.', placeholder: 'Ask a question or name a topic…' },
+  flashcards: { label: 'Flashcards', icon: Layers, heading: 'What would you like to revise?', description: 'Turn a topic or your study materials into cards you can review over time.', placeholder: 'Enter a topic for your flashcards…' },
+  plan: { label: 'Plan', icon: MapIcon, heading: 'What is your learning goal?', description: 'Build a roadmap around your starting point, pace, and goals.', placeholder: 'Describe a goal and your available study time…' },
+  quiz: { label: 'Quiz', icon: Target, heading: 'What should we test?', description: 'Work through one question at a time, with hints and feedback along the way.', placeholder: 'Choose a topic to be quizzed on…' },
+}
+
+export const modeOrder: Mode[] = ['adaptive', 'personal', 'flashcards', 'plan', 'quiz']
+
+export const starters = [
+  { label: 'Cardiac physiology', subtitle: 'Medicine', icon: HeartPulse, color: 'rose', prompt: 'Teach me cardiovascular physiology. Start by assessing what I know about cardiac output.' },
+  { label: 'Learn Python', subtitle: 'Programming', icon: Code2, color: 'purple', prompt: 'Help me learn Python from the beginning. Start with a short practical exercise.' },
+  { label: 'Newton’s laws', subtitle: 'Physics', icon: FlaskConical, color: 'green', prompt: 'Explain acceleration and show me how it relates to Newton’s laws.' },
+]
+
+export const physicsExample = {
+  id: 'example-velocity',
+  data: { type: 'simulation' as const, kind: 'velocity' as const, title: 'Velocity over time', description: 'Adjust initial velocity and acceleration. The line’s slope shows how quickly velocity changes.' },
+}
+
+export const tones = ['#8056c9', '#518d78', '#c16f85', '#507ab5', '#ac782e']
+
+export function formatDate(value: string) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(value))
+}
+
+export function dueCards(data?: Workspace) {
+  if (!data) return []
+  const scheduled = new Map(data.reviews.map(review => [`${review.artifactId}:${review.cardIndex}`, Date.parse(review.dueAt)]))
+  const temporary = new Set(data.sessions.filter(session => session.temporary).map(session => session.id))
+  const now = Date.now()
+  return data.artifacts.flatMap(artifact => artifact.component.type === 'flashcards' && !temporary.has(artifact.sessionId)
+    ? artifact.component.cards.flatMap((card, index) => (scheduled.get(`${artifact.id}:${index}`) ?? 0) <= now ? [{ artifact, card, index }] : [])
+    : [])
+}

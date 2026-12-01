@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_DB: study_ai
+      POSTGRES_USER: study_ai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U study_ai -d study_ai"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      HOST: 127.0.0.1
+      PORT: 3000
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: 5173
+      STUDY_API_ORIGIN: http://127.0.0.1:3000
+      DATABASE_URL: postgresql://study_ai:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/study_ai
+      SECURE_COOKIES: ${SECURE_COOKIES:-false}
+    ports:
+      - "127.0.0.1:${STUDY_AI_PORT:-5173}:5173"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

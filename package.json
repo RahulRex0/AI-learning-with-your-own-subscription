@@ -1,0 +1,63 @@
+{
+  "name": "study-ai",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n api,web \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "tsx watch server/index.ts",
+    "dev:web": "node scripts/web.mjs dev",
+    "build": "next build",
+    "start": "concurrently -k -n api,web \"npm:start:api\" \"npm:start:web\"",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:browser": "playwright test --config test/playwright.config.mjs",
+    "start:api": "tsx server/index.ts",
+    "start:web": "node scripts/web.mjs start",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.2.8",
+    "@fontsource/instrument-serif": "^5.3.0",
+    "@napi-rs/canvas": "^0.1.80",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "concurrently": "^9.2.1",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "image-size": "^2.2.0",
+    "jose": "^6.2.18",
+    "katex": "^0.19.1",
+    "lucide-react": "^0.577.0",
+    "next": "^16",
+    "pdf-parse": "^2.4.5",
+    "pg": "^8.16.3",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "saxes": "^6.0.0",
+    "tesseract.js": "^7.0.0",
+    "tsx": "^4.21.0",
+    "yauzl": "^3.4.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.19.3",
+    "@types/pg": "^8.15.6",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "fflate": "^0.8.3",
+    "pdf-lib": "^1.17.1",
+    "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "katex": "$katex"
+  }
+}

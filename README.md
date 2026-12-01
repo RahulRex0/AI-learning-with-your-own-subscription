@@ -1,0 +1,129 @@
+# Study AI
+
+A study workspace for tutoring, flashcard review, learning roadmaps, and adaptive quizzes. Study AI uses Next.js, React, and TypeScript, with an Express API and PostgreSQL for accounts and learning data.
+
+![The Study AI workspace](docs/workspace.png)
+
+## Learning modes
+
+| Mode | Use it to |
+| --- | --- |
+| Adaptive Study | Start with a goal and move through assessment, instruction, practice, and review as your learning progresses. |
+| Personal Study | Work through a concept with explanations, examples, and questions. |
+| Flashcards | Generate or import a deck, edit cards, rate your recall, and revisit due cards. |
+| Plan | Build or edit a roadmap, track milestones, and launch learning activities from them. |
+| Quiz | Answer one question at a time, get hints and feedback, and choose continuous practice or a fixed-length quiz with results. |
+
+Projects group conversations, study materials, notes, and topic mastery. The workspace can display flashcards, roadmaps, quizzes, citation lists, concept maps, and adjustable graphs and simulations alongside the conversation.
+
+Use **Quiz options** in the composer to set the difficulty, question type, and length before starting a quiz. When a fixed-length quiz ends, open **View quiz results** for a breakdown of independent answers, assisted answers, partial answers, incorrect answers, and reveals. Quiz results are available when you reopen the final question.
+
+In browsers that support on-device speech recognition, the microphone in the composer adds dictated text to your draft. Your browser may ask to prepare a local language pack or allow microphone access. Review your draft before sending it.
+
+Use the pencil on a learner message or the retry icon on a tutor reply to branch from that point in the conversation. The branch opens with earlier turns and a prompt ready to send. Turn on **Temporary** before sending the first message to keep a session in history without using or updating the shared learning memory. Temporary decks stay out of the workspace revision queue.
+
+In **Revision queue**, open a concept under **Knowledge progress** to see the assessments behind its mastery estimate, edit its learning note, or start targeted practice. **Settings → Learning** includes explanation length and a due-only default for flashcard decks.
+
+## Run locally
+
+Use Node.js 22 or newer and PostgreSQL 17.
+
+```sh
+createdb study_ai
+cp .env.example .env
+npm ci
+npm run dev
+```
+
+Set `DATABASE_URL` in `.env` to match your PostgreSQL connection. For example, `postgresql://localhost:5432/study_ai` uses your local PostgreSQL defaults. The server creates the schema on startup. Open [http://127.0.0.1:5173](http://127.0.0.1:5173) and create an account. Next.js proxies API traffic to Express on port 3000 by default.
+
+For a production build, run `npm run build` followed by `npm start`, then open [http://127.0.0.1:5173](http://127.0.0.1:5173). Set `WEB_PORT` to change the Next.js port and `PORT` to change the API port. If you change the API port, set `STUDY_API_ORIGIN` to its new origin before running the build.
+
+## Connect an AI provider
+
+Open Settings and choose a provider and model. Cloud APIs use a provider API key or an instance-managed key. When a provider offers free API usage, its terms and model availability apply. All Study AI features are free to use.
+
+| Provider | Instance configuration |
+| --- | --- |
+| ChatGPT plan | Local opt-in with `SIWC_ENABLED` and `SIWC_TOKEN_KEY`. The learner authorizes the connection. |
+| OpenAI API | `OPENAI_API_KEY`, `OPENAI_MODEL` |
+| Anthropic Claude API | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` |
+| Google Gemini API | `GEMINI_API_KEY`, `GEMINI_MODEL` |
+| DeepSeek API | `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL` |
+| OpenRouter | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` |
+| Ollama | `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, optional `OLLAMA_API_KEY` |
+| LM Studio | `LMSTUDIO_BASE_URL`, `LMSTUDIO_MODEL`, optional `LMSTUDIO_API_KEY` |
+| OpenAI-compatible server | `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_MODEL`, optional `OPENAI_COMPATIBLE_API_KEY` |
+
+For Ollama on the same machine, pull a model your machine can run and set the URL and model explicitly. For example:
+
+```sh
+ollama pull gemma3:4b
+```
+
+```dotenv
+OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+OLLAMA_MODEL=gemma3:4b
+```
+
+For LM Studio, start its local API server and configure its URL, such as `http://127.0.0.1:1234/v1`, with the installed model ID. When Study AI runs in Docker, these URLs must resolve from inside the container. On Docker Desktop, a host service reachable by containers can use `host.docker.internal`. An inference service in the same private Compose network can use its service name.
+
+Personal Study uses guided questions, layered explanations, and checks for understanding. Its references are the product brief and OpenAI’s public Study Mode documentation. Access to the private @Study experience was unavailable. [Using Study Mode in ChatGPT](https://help.openai.com/en/articles/11780217-using-study-mode-in-chatgpt)
+
+### ChatGPT plan usage
+
+Enable this connection on a native loopback installation with an eligible ChatGPT account.
+
+1. Run `openssl rand -hex 32`. Set `SIWC_TOKEN_KEY` in `.env` to the generated value and set `SIWC_ENABLED=true`. Retain the key so Study AI can decrypt saved connections after a restart.
+2. Keep `HOST` and `WEB_HOST` set to `127.0.0.1` and `TRUST_PROXY_HOPS=0`. If you set `APP_ORIGIN`, use the loopback URL with the configured `WEB_PORT`, such as `http://127.0.0.1:5173`.
+3. Restart Study AI and open it at the loopback URL. Under **Settings → AI providers**, select **Continue with ChatGPT** and authorize plan use in your browser. Return to Study AI, review what study context it can send to OpenAI, and select **Allow and continue**. Choose an eligible model and select **Save model preference**.
+
+Study context approval is saved per ChatGPT connection. Existing connections ask for approval on their next use. You can pause study requests in **Settings → AI providers**. Requests with **ChatGPT plan** selected draw from the connected plan or eligible credits. Use **Manage usage** to check usage and limits. OpenAI has a separate process for remotely hosted apps. [Local client guide](https://developers.openai.com/siwc/token-sharing-open-source) · [Hosted partner interest form](https://openai.com/form/sign-in-with-chatgpt-interest/)
+
+## Manage decks and roadmaps
+
+In the Study Library, choose a UTF-8 TSV file with one card per line and two tab-separated fields for front and back. A header with `Front` and `Back` is optional. Each import supports up to 24 cards and creates a saved flashcard session.
+
+Open a deck or roadmap and use the pencil in the activity panel to edit its title and entries. Reordering unchanged cards preserves their review schedules. Editing a card resets its schedule. Renaming or reordering an otherwise unchanged milestone preserves completion. Decks can also be exported as TSV.
+
+## Study materials and search
+
+Use **Attach** in a session or **Add files** in the Study Library. Each file can be up to 5 MiB, and Study AI saves up to 240,000 characters of extracted text per file.
+
+| Format | Text extracted |
+| --- | --- |
+| UTF-8 text, Markdown, CSV, TSV, JSON | File text |
+| PDF | Text from the first 80 pages and local English OCR on up to eight pages without extractable text |
+| PNG, JPEG, WebP | Local English OCR on images up to 16 megapixels |
+| Word (`.docx`) | Main document text |
+| PowerPoint (`.pptx`) | Text on the first 80 slides |
+
+References can include PDF page or PowerPoint slide numbers. The tutor receives relevant text excerpts from these uploads. For longer scans, split the file into smaller PDFs.
+
+Set `SEARXNG_URL` to the base URL of a trusted SearXNG instance with JSON search enabled, or set `STUDY_SEARCH_PROVIDER=wikimedia` for keyless Wikipedia article research. Wikipedia defaults to English. Set `STUDY_WIKIMEDIA_LANGUAGE` to select an edition and `STUDY_WIKIMEDIA_CONTACT` to provide a public operator contact in the API User-Agent. Wikipedia results link to their articles and carry Wikipedia's applicable content licenses. [MediaWiki search API](https://www.mediawiki.org/wiki/API:Search) · [Wikimedia User-Agent policy](https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy)
+
+The configured search service receives a search query when you enable research for a turn. Its URLs are stored as clickable references. Search is disabled until an operator configures a backend.
+
+## Host with Docker Compose
+
+```sh
+cp .env.example .env
+openssl rand -hex 24
+```
+
+Set `POSTGRES_PASSWORD` in `.env` to the generated hexadecimal value, configure any instance-managed providers, then start the stack.
+
+```sh
+docker compose up -d --build
+docker compose logs -f app
+```
+
+The app listens on [http://127.0.0.1:5173](http://127.0.0.1:5173) by default. Set `STUDY_AI_PORT` to change the host port and set `APP_ORIGIN` to the matching browser URL, such as `http://localhost:8181`. PostgreSQL stores its data in the `postgres_data` volume. See the [deployment guide](docs/deployment.md) for TLS, backups, database setup, and a public deployment.
+
+## Development
+
+- Read the [architecture guide](docs/architecture.md) for the learner model, provider adapters, and component protocol.
+- See [contributing](CONTRIBUTING.md) for build and test commands.
+- Follow the [security reporting guidance](SECURITY.md) when reporting a vulnerability.
+
+Study AI is licensed under [AGPL-3.0-only](LICENSE). Third-party libraries, fonts, and inference models retain their own licenses and usage terms.

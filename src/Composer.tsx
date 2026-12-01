@@ -1,0 +1,197 @@
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { ArrowUp, BrainCircuit, ChevronDown, Cpu, Globe2, Paperclip, Square, X } from 'lucide-react'
+import type { ProviderInfo, ReasoningEffort } from '../shared/protocol'
+import type { QuizOptions } from '../shared/quiz'
+import { isStudyFile, studyFileAccept, studyFileFormat, studyFileTypes } from '../shared/uploads'
+import type { Material } from './api'
+import { chatGPTUsage } from './ChatGPTConnection'
+import { ReasoningEffortOptions } from './ReasoningEffortOptions'
+import { VoiceInput } from './VoiceInput'
+
+interface Props {
+  value: string
+  setValue: (text: string) => void
+  onDictate: (text: string) => void
+  placeholder: string
+  files: File[]
+  setFiles: (files: File[]) => void
+  linkedMaterials: Material[]
+  removeLinked: (id: string) => void
+  onSend: () => void
+  onStop: () => void
+  onProvider: () => void
+  onReviewPlanApproval?: () => void
+  provider?: ProviderInfo
+  model?: string
+  planEffort?: {
+    options: ReasoningEffort[]
+    defaultEffort?: ReasoningEffort
+    value?: ReasoningEffort
+    onChange: (effort?: ReasoningEffort) => void
+  }
+  ready: boolean
+  loading: boolean
+  busy: boolean
+  search: boolean
+  searchAvailable: boolean
+  onSearch: (search: boolean) => void
+  searchQuery: string
+  onSearchQuery: (query: string) => void
+  consent: boolean
+  onConsent: (consent: boolean) => void
+  sourcesOnly: boolean
+  onSourcesOnly: (active: boolean) => void
+  quizOptions?: QuizOptions
+  onQuizOptions: (options: QuizOptions) => void
+}
+
+export function Composer(props: Props) {
+  const messageField = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLInputElement>(null)
+  const consentField = useRef<HTMLInputElement>(null)
+  const approvalHintId = useId()
+  const [fileIssue, setFileIssue] = useState('')
+  const [approvalPromptFor, setApprovalPromptFor] = useState<ProviderInfo['id']>()
+  const { planEffort } = props
+  const locked = props.loading || props.busy
+  const chatgptPlan = props.ready && props.provider?.id === 'chatgpt'
+  const cloudProvider = props.ready && !chatgptPlan && props.provider?.funding !== 'local' ? props.provider : undefined
+  const canSend = Boolean(props.value.trim() || props.files.length || props.linkedMaterials.length)
+  const showApprovalPrompt = cloudProvider && canSend && !props.consent && approvalPromptFor === cloudProvider.id
+
+  function requestSend() {
+    if (!canSend || locked) return
+    if (cloudProvider && !props.consent) {
+      setApprovalPromptFor(cloudProvider.id)
+      consentField.current?.focus()
+      return
+    }
+    setApprovalPromptFor(undefined)
+    props.onSend()
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    requestSend()
+  }
+
+  return (
+    <div className="composer-block">
+      <form className="composer" onSubmit={submit} onClick={event => {
+        if (event.target === event.currentTarget) messageField.current?.focus()
+      }}>
+        {(props.files.length > 0 || props.linkedMaterials.length > 0) && <div className="attachments">
+          {props.files.map((file, index) => <FileChip file={file} key={`${file.name}-${index}`} disabled={locked} remove={() => props.setFiles(props.files.filter((_, i) => i !== index))} />)}
+          {props.linkedMaterials.map(file => <span className="file-chip" key={file.id}><Paperclip size={13} /><span>{file.name}</span><button type="button" disabled={locked} title={`Remove ${file.name}`} aria-label={`Remove ${file.name}`} onClick={() => props.removeLinked(file.id)}><X size={14} /></button></span>)}
+        </div>}
+        <textarea ref={messageField} rows={2} aria-label="Message your tutor" disabled={props.loading} readOnly={props.busy} value={props.value} placeholder={props.placeholder} onChange={event => props.setValue(event.target.value)} maxLength={12000} onKeyDown={event => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+            event.preventDefault()
+            requestSend()
+          }
+        }} />
+        <div className="composer-tools">
+          <div className="composer-options">
+            <input type="file" multiple accept={studyFileAccept} ref={picker} disabled={locked} hidden onChange={event => {
+              if (locked) return
+              const selected = Array.from(event.target.files ?? [])
+              const allowed = selected.filter(isStudyFile)
+              const additions = [...props.files, ...allowed].slice(0, 4)
+              props.setFiles(additions)
+              setFileIssue(allowed.length < selected.length ? `Choose ${studyFileTypes} up to 5 MB.` : allowed.length + props.files.length > 4 ? 'Attach up to four files per message.' : '')
+              event.target.value = ''
+            }} />
+            <button className="tool-button" type="button" disabled={locked} onClick={() => picker.current?.click()} title="Attach study materials"><Paperclip size={17} /><span>Attach</span></button>
+            <button className={`tool-button ${props.search ? 'active' : ''}`} type="button" aria-pressed={props.search} onClick={() => props.onSearch(!props.search)} title={props.searchAvailable ? 'Use web search for this message' : 'Web search requires a search provider on the server'} disabled={locked || !props.searchAvailable}><Globe2 size={17} /><span>Web search</span></button>
+            {(props.files.length > 0 || props.linkedMaterials.length > 0 || props.sourcesOnly) && <label className="source-toggle"><input type="checkbox" disabled={locked} checked={props.sourcesOnly} onChange={event => props.onSourcesOnly(event.target.checked)} /> Materials only</label>}
+            <VoiceInput disabled={locked} onTranscript={props.onDictate} />
+          </div>
+          <div className="composer-submit">
+            {planEffort && <span className="effort-picker">
+              <BrainCircuit className="effort-icon" size={15} aria-hidden="true" />
+              <select className="tool-button" aria-label="Reasoning effort" title="Reasoning effort" disabled={locked}
+                value={planEffort.value ?? ''} onChange={event => {
+                  const value = event.currentTarget.value
+                  planEffort.onChange(planEffort.options.find(effort => effort === value))
+                }}>
+                <ReasoningEffortOptions efforts={planEffort.options} defaultEffort={planEffort.defaultEffort} />
+              </select>
+              <ChevronDown className="effort-chevron" size={13} aria-hidden="true" />
+            </span>}
+            <button type="button" className="tool-button provider-button" disabled={locked} onClick={props.onProvider} title="Choose AI provider and model"><Cpu size={16} /><span>{props.ready ? (props.provider?.modelNames?.[props.model ?? ''] || props.model || props.provider?.name) : 'Choose model'}</span><ChevronDown size={13} /></button>
+            {props.busy ? <button type="button" className="send-button" title="Stop response" aria-label="Stop response" onClick={props.onStop}><Square size={15} fill="currentColor" /></button> : <button className="send-button" title="Send message" aria-label="Send message" type="submit" disabled={locked || !canSend}><ArrowUp size={20} /></button>}
+          </div>
+        </div>
+        {props.quizOptions && <QuizSetup options={props.quizOptions} onChange={props.onQuizOptions} busy={locked} />}
+      </form>
+      {fileIssue && <p className="microcopy" role="status">{fileIssue}</p>}
+      {chatgptPlan && <p className="microcopy plan-usage">
+        {props.provider?.chatgptApproval?.granted ? 'Using ChatGPT plan' : props.onReviewPlanApproval
+          ? <button type="button" className="text-button" onClick={props.onReviewPlanApproval}>Review ChatGPT approval</button>
+          : 'ChatGPT approval required'}
+        <a href={chatGPTUsage} target="_blank" rel="noopener noreferrer">Manage usage</a>
+      </p>}
+      {cloudProvider && canSend && <label className="consent">
+        <input ref={consentField} type="checkbox" checked={props.consent} disabled={locked}
+          aria-describedby={showApprovalPrompt ? approvalHintId : undefined}
+          onChange={event => {
+            setApprovalPromptFor(undefined)
+            props.onConsent(event.target.checked)
+          }} />
+        <span>Allow {cloudProvider.name} to receive this message and relevant conversation history, learning memory, and study materials.</span>
+      </label>}
+      {showApprovalPrompt && <p className="microcopy consent-prompt" id={approvalHintId} role="alert">Check the box to approve this message, then press Send.</p>}
+      {props.search && <label className="search-query">Web query <input placeholder="Use keywords from your message" readOnly={locked} value={props.searchQuery} maxLength={400} onChange={event => props.onSearchQuery(event.target.value)} /><small>Sent to the configured search provider.</small></label>}
+    </div>
+  )
+}
+
+function QuizSetup({ options, onChange, busy }: { options: QuizOptions; onChange: (options: QuizOptions) => void; busy: boolean }) {
+  return <details className="quiz-setup">
+    <summary>Quiz options{options.length !== null && <span> · {options.length} questions</span>}</summary>
+    <fieldset className="quiz-setup-fields" disabled={busy} aria-label="Quiz options">
+      <label>Quiz difficulty
+        <select value={options.difficulty} onChange={event => onChange({ ...options, difficulty: event.target.value as QuizOptions['difficulty'] })}>
+          <option value="adaptive">Adaptive</option>
+          <option value="beginner">Beginner</option>
+          <option value="intermediate">Intermediate</option>
+          <option value="advanced">Advanced</option>
+        </select>
+      </label>
+      <label>Question type
+        <select value={options.questionType} onChange={event => onChange({ ...options, questionType: event.target.value as QuizOptions['questionType'] })}>
+          <option value="adaptive">Adaptive</option>
+          <option value="multiple-choice">Multiple choice</option>
+          <option value="written">Written response</option>
+          <option value="fill-in-the-blank">Fill in the blank</option>
+          <option value="numerical">Numerical</option>
+          <option value="scenario">Scenario</option>
+        </select>
+      </label>
+      <label>Quiz length
+        <select value={options.length ?? ''} onChange={event => onChange({ ...options, length: event.target.value ? Number(event.target.value) : null })}>
+          <option value="">Continuous</option>
+          {[3, 5, 10, 15, 20].map(length => <option key={length} value={length}>{length} questions</option>)}
+        </select>
+      </label>
+    </fieldset>
+  </details>
+}
+
+function FileChip({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
+  const [thumbnail, setThumbnail] = useState('')
+  useEffect(() => {
+    if (studyFileFormat(file.name, file.type)?.kind !== 'image') {
+      setThumbnail('')
+      return
+    }
+    const url = URL.createObjectURL(file)
+    setThumbnail(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file])
+  return <span className="file-chip">
+    {/* eslint-disable-next-line @next/next/no-img-element */}
+    {thumbnail ? <img src={thumbnail} alt="" /> : <Paperclip size={13} />}
+    <span>{file.name}</span><button type="button" disabled={disabled} aria-label={`Remove ${file.name}`} onClick={remove}><X size={14} /></button>
+  </span>
+}
