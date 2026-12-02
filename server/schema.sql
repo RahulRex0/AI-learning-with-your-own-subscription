@@ -8,6 +8,10 @@ CREATE TABLE IF NOT EXISTS users (
   CHECK ((email IS NULL) = (password_hash IS NULL))
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS chatgpt_subject text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS chatgpt_login_client_id text;
+CREATE UNIQUE INDEX IF NOT EXISTS users_chatgpt_subject ON users(chatgpt_subject);
+
 CREATE TABLE IF NOT EXISTS login_sessions (
   token_hash text PRIMARY KEY,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,

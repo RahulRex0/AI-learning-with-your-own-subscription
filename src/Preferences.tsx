@@ -6,6 +6,7 @@ import { modeInfo, modeOrder } from './study'
 import { ChatGPTConnection } from './ChatGPTConnection'
 import { ReasoningEffortOptions } from './ReasoningEffortOptions'
 import { AccountForm } from './AccountForm'
+import { ChatGPTSignIn } from './ChatGPTSignIn'
 
 export type PreferencesTab = 'provider' | 'study' | 'account'
 
@@ -22,6 +23,7 @@ interface Props {
 
 export function Preferences({ tab, onTab, data, selection, onSelection, onSettings, onIdentity, onDataChange }: Props) {
   const [busy, setBusy] = useState(false)
+  const [chatGPTBusy, setChatGPTBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -32,7 +34,7 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
   const credentialSource: CredentialSource | undefined = provider?.acceptsUserKey
     ? (provider.enabled && draft?.credentialSource === 'instance' ? 'instance' : 'user')
     : undefined
-  const canRefreshModels = credentialSource === 'user' ? Boolean(draft?.apiKey?.trim()) : provider?.enabled
+  const canRefreshModels = credentialSource === 'user' ? Boolean(draft?.apiKey?.trim()) : provider?.enabled || !!provider?.chatgptApproval
   const modelOptions = provider && discovered?.providerId === provider.id ? discovered.models : provider?.models ?? []
   const modelCapabilities = draft && provider && (
     provider.modelCapabilities?.[draft.model] ?? (provider.id !== 'chatgpt' || provider.defaultModel === draft.model ? provider.capabilities : undefined)
@@ -90,13 +92,18 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
               if (next) setDraft({ id: next.id, model: next.defaultModel,
                 ...(next.acceptsUserKey && { credentialSource: next.enabled ? 'instance' : 'user' }),
               })
-            }}><option value="" disabled>Choose a provider</option>{data.providers.map(item => <option key={item.id} value={item.id}>{item.name}{!item.enabled && !item.acceptsUserKey ? item.id === 'chatgpt' ? ' (sign-in required)' : ' (server setup required)' : ''}</option>)}</select><ChevronDown size={15} /></span></label>
+            }}>
+              <option value="" disabled>Choose a provider</option>
+              {data.providers.map(item => <option key={item.id} value={item.id}>
+                {item.name}{item.id !== 'chatgpt' && !item.enabled && !item.acceptsUserKey ? ' (server setup required)' : ''}
+              </option>)}
+            </select><ChevronDown size={15} /></span></label>
             {provider && draft && (
               <>
                 <div className="model-row"><label>Model {provider.id === 'chatgpt' ? <span className="select">
                   <select value={modelOptions.includes(draft.model) ? draft.model : ''} disabled={!provider.enabled} required
                     onChange={event => setDraft({ ...draft, model: event.target.value, reasoningEffort: undefined })}>
-                    <option value="" disabled>{provider.enabled ? 'Choose a model' : 'Connect a ChatGPT plan'}</option>
+                    <option value="" disabled>{provider.enabled ? 'Choose a model' : 'No ChatGPT models available'}</option>
                     {modelOptions.map(model => <option key={model} value={model}>{provider.modelNames?.[model] ?? model}</option>)}
                   </select><ChevronDown size={15} /></span> : <>
                     <input list="provider-model-options" value={draft.model} maxLength={240} required onChange={event => setDraft({ ...draft, model: event.target.value, reasoningEffort: undefined })} />
@@ -107,7 +114,10 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
                       credentialSource, ...(credentialSource === 'user' && draft.apiKey?.trim() ? { apiKey: draft.apiKey.trim() } : {}),
                     })
                     setDiscovered({ providerId: provider.id, models })
-                    if (provider.id === 'chatgpt') await onDataChange()
+                    if (provider.id === 'chatgpt') {
+                      await onDataChange()
+                      if (!draft.model && models[0]) setDraft({ ...draft, model: models[0] })
+                    }
                   }, 'Model list refreshed.')}><RefreshCw size={14} /> Refresh models</button>
                 </div>
                 {effortOptions?.length ? <label>Reasoning effort <span className="select">
@@ -166,17 +176,20 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
             <AccountForm guest disabled={busy} onBusyChange={setBusy} onIdentity={onIdentity} />
           ) : (
             <div className="account-line">
-              <span className="avatar">{data.user.name.slice(0, 1).toUpperCase()}</span><div><strong>{data.user.name}</strong><p>{data.user.email}</p></div>
-              <button type="button" className="button" disabled={busy} onClick={() => void action(async () => { await api('/auth/logout', 'POST'); await onIdentity() })}><LogOut size={15} /> Sign out</button>
+              <span className="avatar">{data.user.name.slice(0, 1).toUpperCase()}</span><div><strong>{data.user.name}</strong><p>{data.user.email ?? 'ChatGPT account'}</p></div>
+              <button type="button" className="button" disabled={busy || chatGPTBusy} onClick={() => void action(async () => { await api('/auth/logout', 'POST'); await onIdentity() })}><LogOut size={15} /> Sign out</button>
             </div>
           )}
+          {data.user.chatgptLinked
+            ? <p className="info-line" role="status"><Shield size={16} /> ChatGPT sign-in linked</p>
+            : data.user.email && <ChatGPTSignIn intent="link" disabled={busy} onBusyChange={setChatGPTBusy} onIdentity={async () => { await onDataChange() }} />}
           <div className="privacy-actions">
             <p className="info-line"><Shield size={17} /> Export or delete the data saved to this workspace.</p>
             <div className="dialog-actions">
               <a className="button" href="/api/export" download="study-ai-data.json"><Download size={16} /> Export data</a>
-              <button type="button" className="button danger" disabled={busy} onClick={() => setConfirmDelete(!confirmDelete)}><Trash2 size={15} /> Delete workspace</button>
+              <button type="button" className="button danger" disabled={busy || chatGPTBusy} onClick={() => setConfirmDelete(!confirmDelete)}><Trash2 size={15} /> Delete workspace</button>
             </div>
-            {confirmDelete && <div className="delete-confirm"><p>Permanently delete this account or guest workspace and all of its study data?</p><div className="dialog-actions"><button className="button" type="button" onClick={() => setConfirmDelete(false)}>Cancel</button><button className="button danger" type="button" disabled={busy} onClick={() => void action(async () => { await api('/account', 'DELETE'); setConfirmDelete(false); await onIdentity() }, 'Workspace deleted.')}>Delete permanently</button></div></div>}
+            {confirmDelete && <div className="delete-confirm"><p>Permanently delete this account or guest workspace and all of its study data?</p><div className="dialog-actions"><button className="button" type="button" onClick={() => setConfirmDelete(false)}>Cancel</button><button className="button danger" type="button" disabled={busy || chatGPTBusy} onClick={() => void action(async () => { await api('/account', 'DELETE'); setConfirmDelete(false); await onIdentity() }, 'Workspace deleted.')}>Delete permanently</button></div></div>}
           </div>
         </>
       )}

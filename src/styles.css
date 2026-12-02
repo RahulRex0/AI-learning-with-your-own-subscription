@@ -159,6 +159,14 @@ input[type='checkbox'], input[type='radio'], input[type='range'] { accent-color:
 .welcome-scroll { overflow: auto; min-height: 0; height: 100%; scrollbar-width: thin; }
 .welcome { max-width: 1000px; margin: 0 auto; padding: 33px 28px 30px; }
 .sign-in-page { max-width: 540px; }
+.chatgpt-sign-in { display: grid; gap: 8px; padding-bottom: 13px; border-bottom: 1px solid var(--line); }
+.chatgpt-sign-in > .chatgpt-continue { min-height: 40px; }
+.chatgpt-study-consent { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; align-items: start; }
+.chatgpt-study-consent input { margin: 2px 0 0; accent-color: var(--primary); }
+.chatgpt-study-consent label { font-size: 13px; font-weight: 800; }
+.chatgpt-study-consent p { grid-column: 2; }
+.chatgpt-account-link { display: grid; gap: 8px; }
+.chatgpt-account-link > .chatgpt-continue { justify-self: start; }
 .open-page {
   container-type: inline-size;
   padding-block: clamp(1.625rem, 4vw, 3rem) 1.25rem;

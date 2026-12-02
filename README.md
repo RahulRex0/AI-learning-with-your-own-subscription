@@ -47,7 +47,7 @@ Open Settings and choose a provider and model. A learner can supply their own AP
 
 | Provider | Instance configuration |
 | --- | --- |
-| ChatGPT plan | Local opt-in with `SIWC_ENABLED` and `SIWC_TOKEN_KEY`. The learner authorizes the connection. |
+| ChatGPT plan | Available by default on native loopback installations. The learner authorizes the connection. |
 | OpenAI API | `OPENAI_API_KEY`, `OPENAI_MODEL` |
 | Anthropic Claude API | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` |
 | Google Gemini API | `GEMINI_API_KEY`, `GEMINI_MODEL` |
@@ -75,11 +75,13 @@ Personal Study uses guided questions, layered explanations, and checks for under
 
 ### ChatGPT plan usage
 
-Enable this connection on a native loopback installation with an eligible ChatGPT account.
+Open Study AI at `http://127.0.0.1:5173` and choose **Continue with ChatGPT** on the sign-in page. Study AI links your sign-in automatically. The same authorization connects your plan and selects an eligible ChatGPT model as your default when available. **Allow ChatGPT study requests** starts checked and approves sharing relevant study context with OpenAI when you complete sign-in. Clear the checkbox before continuing to skip granting approval during sign-in.
 
-1. Run `openssl rand -hex 32`. Set `SIWC_TOKEN_KEY` in `.env` to the generated value and set `SIWC_ENABLED=true`. Retain the key so Study AI can decrypt saved connections after a restart.
-2. Keep `HOST` and `WEB_HOST` set to `127.0.0.1` and `TRUST_PROXY_HOPS=0`. If you set `APP_ORIGIN`, use the loopback URL with the configured `WEB_PORT`, such as `http://127.0.0.1:5173`.
-3. Restart Study AI and open it at the loopback URL. Under **Settings → AI providers**, select **Continue with ChatGPT** and authorize plan use in your browser. Return to Study AI, review what study context it can send to OpenAI, and select **Allow and continue**. Choose an eligible model and select **Save model preference**.
+To keep an existing email-and-password workspace, sign into Study AI with your email and open **Settings → Account & data → Link ChatGPT sign-in**. After linking, both sign-in methods open the same workspace and study history. If ChatGPT already opens a separate workspace with no study content, you can confirm moving its sign-in and closing the empty workspace.
+
+Study AI creates a private `.env.siwc-key` file for local connections. Keep this file so Study AI can decrypt saved connections after a restart. If your installation already uses `SIWC_TOKEN_KEY`, keep that value in `.env`.
+
+Sign-in requires `HOST` and `WEB_HOST` to bind to `127.0.0.1` and `TRUST_PROXY_HOPS=0`. If you set `APP_ORIGIN`, use the loopback URL with the configured `WEB_PORT`. Set `SIWC_ENABLED=false` if you expose the app through a proxy, tunnel, or port forward.
 
 Study context approval is saved per ChatGPT connection. Existing connections ask for approval on their next use. You can pause study requests in **Settings → AI providers**. Requests with **ChatGPT plan** selected draw from the connected plan or eligible credits. Use **Manage usage** to check usage and limits. OpenAI has a separate process for remotely hosted apps. [Local client guide](https://developers.openai.com/siwc/token-sharing-open-source) · [Hosted partner interest form](https://openai.com/form/sign-in-with-chatgpt-interest/)
 

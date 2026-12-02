@@ -49,6 +49,10 @@ function BrandMark({ size = 18 }: { size?: number }) {
   return <span className="brand-mark" aria-hidden="true"><BookOpen size={size} strokeWidth={1.9} /><span /></span>
 }
 
+function reloadAfterSignIn() {
+  window.location.reload()
+}
+
 function configuredSelection(data: Workspace): ProviderSelection | undefined {
   if (data.settings.provider) return data.settings.provider
   const available = data.providers.find(provider => provider.enabled && provider.funding === 'local') ?? data.providers.find(provider => provider.enabled)
@@ -908,7 +912,7 @@ export function App() {
       <section className="open-page" aria-labelledby="sign-in-heading">
         <h1 id="sign-in-heading" className="open-page-title">Sign in to Study AI</h1>
       </section>
-      <AccountForm allowGuest={guestAvailable} onIdentity={() => window.location.reload()} />
+      <AccountForm allowGuest={guestAvailable} allowChatGPT onIdentity={reloadAfterSignIn} />
     </div>
   </main>
 

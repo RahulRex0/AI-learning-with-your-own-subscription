@@ -3,6 +3,10 @@ import { api } from './api'
 import { Dialog } from './Dialog'
 
 export const chatGPTUsage = 'https://chatgpt.com/settings/usage'
+export const chatGPTStudyContext = {
+  sharing: 'When you send a message using your connected ChatGPT plan, Study AI may share it with OpenAI along with relevant conversation history, learning memory, and study materials.',
+  futureRequests: 'This approval applies to future requests using this connection. You can pause study requests or disconnect at any time in Settings under AI providers.',
+}
 
 export function ChatGPTApprovalDialog({ connectionId, onClose, onApproved }: {
   connectionId: string
@@ -28,8 +32,8 @@ export function ChatGPTApprovalDialog({ connectionId, onClose, onApproved }: {
 
   return <Dialog title="Allow ChatGPT study requests" onClose={onClose} closeDisabled={busy}>
     <div className="fields">
-      <p>When you send a message using your connected ChatGPT plan, Study AI may share it with OpenAI along with relevant conversation history, learning memory, and study materials.</p>
-      <p className="field-help">This approval applies to future requests using this connection. You can pause study requests or disconnect at any time in Settings under AI providers.</p>
+      <p>{chatGPTStudyContext.sharing}</p>
+      <p className="field-help">{chatGPTStudyContext.futureRequests}</p>
       <p className="field-help plan-usage">
         Eligible requests use your ChatGPT plan or credits.
         <a href={chatGPTUsage} target="_blank" rel="noopener noreferrer">Manage usage</a>

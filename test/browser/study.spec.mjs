@@ -34,10 +34,82 @@ test.beforeEach(async ({ page, baseURL }) => {
   expect(guest.status()).toBe(201);
 });
 
+test('AI providers shows ChatGPT plan on a local install without a configured key', async ({ page }) => {
+  await openStudy(page);
+  await button(page, 'Settings').click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  await button(settings, 'AI providers').click();
+  await expect(button(settings, 'Continue with ChatGPT')).toBeVisible();
+  const providers = settings.getByRole('combobox', { name: 'Provider' });
+  await expect(providers.getByRole('option', { name: 'ChatGPT plan', exact: true })).toHaveCount(1);
+  await providers.selectOption('chatgpt');
+  await expect(settings.getByRole('combobox', { name: 'Model' })).toBeDisabled();
+  await expect(button(settings, 'Save model preference')).toBeDisabled();
+});
+
 test('the signed-out workspace can be opened as a guest, claimed, and opened again by signing in', async ({ page }) => {
   await page.context().clearCookies();
+  await page.addInitScript(() => { window.open = () => null; });
+  // The server integration tests exercise the real OAuth attempt and browser binding.
+  let pendingChatGPT = false;
+  let linkingChatGPT = false;
+  let linkedChatGPT = false;
+  const studyApprovals = [];
+  await page.route(isWorkspace, async route => {
+    if (!linkedChatGPT) return route.fallback();
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const workspace = await response.json();
+    workspace.user.chatgptLinked = true;
+    return route.fulfill({ response, json: workspace });
+  });
+  await page.route(/\/api\/auth\/chatgpt(?:\/[^/]+)?$/u, route => {
+    switch (new URL(route.request().url()).pathname.split('/').at(-1)) {
+      case 'chatgpt': return route.fulfill({ json: { available: true } });
+      case 'status': return route.fulfill({ json: linkingChatGPT
+        ? { pending: false, ready: true, linking: true }
+        : { pending: pendingChatGPT, ready: false } });
+      case 'start': {
+        const attempt = route.request().postDataJSON();
+        linkingChatGPT = attempt?.link === true;
+        pendingChatGPT = !linkingChatGPT;
+        if (!linkingChatGPT) studyApprovals.push(attempt?.approveStudyContext);
+        return route.fulfill({ json: { authorizationUrl: 'https://auth.openai.com/api/accounts/authorize' } });
+      }
+      case 'finish':
+        if (route.request().postDataJSON()?.transfer !== true) {
+          return route.fulfill({ status: 409, json: { code: 'chatgpt_empty_workspace', error: 'Confirm the move.' } });
+        }
+        linkedChatGPT = true;
+        linkingChatGPT = false;
+        return route.fulfill({ status: 204 });
+      case 'cancel':
+        pendingChatGPT = false;
+        linkingChatGPT = false;
+        return route.fulfill({ status: 204 });
+      default: return route.abort();
+    }
+  });
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Sign in to Study AI' })).toBeVisible();
+  const chatgpt = button(page, 'Continue with ChatGPT');
+  const studyApproval = page.getByRole('checkbox', { name: 'Allow ChatGPT study requests' });
+  await expect(studyApproval).toBeChecked();
+  await chatgpt.click();
+  const signInLink = page.getByRole('link', { name: 'Open ChatGPT sign-in' });
+  await expect(signInLink).toHaveAttribute('href', /^https:\/\/auth\.openai\.com\//);
+  await expect(button(page, 'Sign in')).toBeDisabled();
+  await button(page, 'Cancel sign-in').click();
+  await expect(signInLink).toHaveCount(0);
+  await expect(chatgpt).toBeEnabled();
+  await expect(button(page, 'Sign in')).toBeEnabled();
+  expect(studyApprovals).toEqual([true]);
+  await studyApproval.uncheck();
+  await chatgpt.click();
+  await expect(signInLink).toBeVisible();
+  expect(studyApprovals).toEqual([true, undefined]);
+  await button(page, 'Cancel sign-in').click();
+  await expect(chatgpt).toBeEnabled();
   expect((await page.context().cookies()).some(cookie => cookie.name === 'study_session')).toBe(false);
   await button(page, 'Continue as guest').click();
   await expect(button(page, 'Settings')).toBeEnabled();
@@ -49,6 +121,15 @@ test('the signed-out workspace can be opened as a guest, claimed, and opened aga
   await settings.getByLabel('Email').fill(email);
   await settings.getByLabel('Password').fill(password);
   await button(settings, 'Create account').click();
+  const linkChatGPT = button(settings, 'Link ChatGPT sign-in');
+  await expect(linkChatGPT).toBeVisible();
+  await expect(settings.getByRole('checkbox', { name: 'Allow ChatGPT study requests' })).toHaveCount(0);
+  await linkChatGPT.click();
+  const move = button(settings, 'Move ChatGPT sign-in');
+  await expect(move).toBeVisible();
+  expect(linkedChatGPT).toBe(false);
+  await move.click();
+  await expect(settings.getByText('ChatGPT sign-in linked', { exact: true })).toBeVisible();
   await button(settings, 'Sign out').click();
   await expect(page.getByRole('heading', { name: 'Sign in to Study AI' })).toBeVisible();
   await page.getByLabel('Email').fill(email);
@@ -343,6 +424,7 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   await page.route(isWorkspace, async route => {
     const response = await route.fetch();
     const workspace = await response.json();
+    workspace.user = { ...workspace.user, email: null, isGuest: false, chatgptLinked: true };
     workspace.providers = [{
       id: 'chatgpt', name: 'ChatGPT plan', enabled: true, requiresKey: false, acceptsUserKey: false, funding: 'chatgpt-plan',
       defaultModel: model, models: [model], modelNames: { [model]: 'GPT-6.2-Sol' }, capabilities, modelCapabilities: { [model]: capabilities },
@@ -374,6 +456,12 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   });
 
   await openStudy(page);
+  await button(page, 'Settings').click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  await button(settings, 'Account & data').click();
+  await expect(settings.getByText('ChatGPT sign-in linked', { exact: true })).toBeVisible();
+  await expect(button(settings, 'Link ChatGPT sign-in')).toHaveCount(0);
+  await button(settings, 'Close dialog').click();
   const effort = page.getByRole('combobox', { name: 'Reasoning effort' });
   await expect(effort).toHaveValue('');
   expect(await effort.locator('option').evaluateAll(options => options.map(option => option.value))).toEqual(['', ...effortOptions]);

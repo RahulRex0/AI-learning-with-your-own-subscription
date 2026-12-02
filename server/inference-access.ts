@@ -34,7 +34,7 @@ export async function canUseSharedInference(accountId?: string, db: Database = p
   if (!accountId) return false;
   const result = await db.query(`
     SELECT 1 FROM shared_inference_grants g JOIN users u ON u.id=g.user_id
-    WHERE g.user_id=$1 AND u.email IS NOT NULL
+    WHERE g.user_id=$1 AND (u.email IS NOT NULL OR u.chatgpt_subject IS NOT NULL)
   `, [accountId]);
   return Boolean(result.rowCount);
 }

@@ -24,12 +24,13 @@ test('account cleanup expires guest data and stale login sessions while preservi
       const { purgeExpiredAccounts } = await import('../server/account-cleanup.js');
       await migrate();
       const { rows: accounts } = await pool.query<{ id: string; name: string }>(`
-        INSERT INTO users(email, password_hash, name, created_at) VALUES
-          (NULL, NULL, 'Expired guest', now() - interval '31 days'),
-          (NULL, NULL, 'Guest without a session', now() - interval '31 days'),
-          (NULL, NULL, 'Active guest', now() - interval '31 days'),
-          (NULL, NULL, 'Recent guest', now() - interval '1 day'),
-          ('registered@example.test', 'fixture-hash', 'Registered learner', now() - interval '31 days')
+        INSERT INTO users(email, password_hash, chatgpt_subject, name, created_at) VALUES
+          (NULL, NULL, NULL, 'Expired guest', now() - interval '31 days'),
+          (NULL, NULL, NULL, 'Guest without a session', now() - interval '31 days'),
+          (NULL, NULL, NULL, 'Active guest', now() - interval '31 days'),
+          (NULL, NULL, NULL, 'Recent guest', now() - interval '1 day'),
+          ('registered@example.test', 'fixture-hash', NULL, 'Registered learner', now() - interval '31 days'),
+          (NULL, NULL, 'fixture-subject', 'ChatGPT learner', now() - interval '31 days')
         RETURNING id, name`);
       const accountId = (name: string) => {
         const account = accounts.find((row) => row.name === name);
@@ -39,28 +40,30 @@ test('account cleanup expires guest data and stale login sessions while preservi
       const expiredGuest = accountId('Expired guest');
       const activeGuest = accountId('Active guest');
       const registeredLearner = accountId('Registered learner');
+      const chatgptLearner = accountId('ChatGPT learner');
       await pool.query(`
         INSERT INTO login_sessions(token_hash, user_id, expires_at) VALUES
           ('expired-guest-session', $1, now() - interval '1 day'),
           ('active-guest-session', $2, now() + interval '1 day'),
-          ('expired-registered-session', $3, now() - interval '1 day')`,
-      [expiredGuest, activeGuest, registeredLearner]);
+          ('expired-registered-session', $3, now() - interval '1 day'),
+          ('expired-chatgpt-session', $4, now() - interval '1 day')`,
+      [expiredGuest, activeGuest, registeredLearner, chatgptLearner]);
       await pool.query(`
         INSERT INTO notes(user_id, title) VALUES
-          ($1, 'Expired note'), ($2, 'Active note'), ($3, 'Registered note')`,
-      [expiredGuest, activeGuest, registeredLearner]);
+          ($1, 'Expired note'), ($2, 'Active note'), ($3, 'Registered note'), ($4, 'ChatGPT note')`,
+      [expiredGuest, activeGuest, registeredLearner, chatgptLearner]);
       await pool.query(`
         INSERT INTO materials(user_id, name, mime_type, content)
         VALUES ($1, 'Expired material', 'text/plain', 'Preview text')`, [expiredGuest]);
 
-      assert.deepEqual(await purgeExpiredAccounts(), { expiredSessions: 2, expiredGuests: 2 });
+      assert.deepEqual(await purgeExpiredAccounts(), { expiredSessions: 3, expiredGuests: 2 });
       assert.deepEqual(await purgeExpiredAccounts(), { expiredSessions: 0, expiredGuests: 0 });
       const { rows: users } = await pool.query('SELECT name FROM users ORDER BY name');
-      assert.deepEqual(users.map(({ name }) => name), ['Active guest', 'Recent guest', 'Registered learner']);
+      assert.deepEqual(users.map(({ name }) => name), ['Active guest', 'ChatGPT learner', 'Recent guest', 'Registered learner']);
       const { rows: sessions } = await pool.query('SELECT token_hash FROM login_sessions');
       assert.deepEqual(sessions.map(({ token_hash }) => token_hash), ['active-guest-session']);
       const { rows: notes } = await pool.query('SELECT title FROM notes ORDER BY title');
-      assert.deepEqual(notes.map(({ title }) => title), ['Active note', 'Registered note']);
+      assert.deepEqual(notes.map(({ title }) => title), ['Active note', 'ChatGPT note', 'Registered note']);
       assert.equal((await pool.query('SELECT id FROM materials WHERE user_id=$1', [expiredGuest])).rowCount, 0);
     } finally {
       await pool.end();

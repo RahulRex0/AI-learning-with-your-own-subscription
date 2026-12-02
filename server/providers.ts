@@ -221,7 +221,6 @@ function getPlanCapabilities(model?: PlanModel): ProviderCapabilities {
 
 export async function getAccountProviderCatalog(userId: string): Promise<ProviderInfo[]> {
   const catalog = getProviderCatalog(await canUseSharedInference(userId));
-  if (!localPlanOrigin()) return catalog;
   const connection = await cachedSiwcConnection(userId).catch(() => undefined);
   const models = connection?.models ?? [];
   const defaultModel = models[0]?.id ?? '';

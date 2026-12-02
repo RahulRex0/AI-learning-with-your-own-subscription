@@ -1,6 +1,6 @@
 import type { Activity, Component, Mode, ProviderInfo, ProviderSelection } from '../shared/protocol'
 
-export interface User { id: string; email: string | null; name: string; isGuest: boolean }
+export interface User { id: string; email: string | null; name: string; isGuest: boolean; chatgptLinked?: boolean }
 export interface Settings {
   appearance: 'light' | 'dark' | 'system'
   defaultMode: Mode

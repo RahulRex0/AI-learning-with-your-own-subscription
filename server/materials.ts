@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
+import { isGuestAccount } from './auth.js';
 import { accountFrom, HttpError, optionalId, ownedProject, ownedSession, title, uuid } from './http.js';
 import { materialFields, noteFields, pool } from './db.js';
 import { studyFileFormat, studyFileLimit, studyFileTypes } from '../shared/uploads';
@@ -74,7 +75,7 @@ materialRoutes.post('/materials', async (req, res) => {
     } else {
       content = await extractMaterial({
         accountId: user.id,
-        guestAddress: user.email === null ? (req.ip ?? 'unknown') : null,
+        guestAddress: isGuestAccount(user) ? (req.ip ?? 'unknown') : null,
       }, format.kind, data, format.mimeType);
     }
   }

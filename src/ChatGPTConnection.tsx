@@ -118,7 +118,7 @@ export function ChatGPTConnection({ onChanged, userId }: {
     }
   }
 
-  if (status && !status.available) return <p className="settings-footnote">ChatGPT plan connection is available on configured local installations.</p>
+  if (status && !status.available) return <p className="settings-footnote">ChatGPT plan sign-in is unavailable on this installation.</p>
   if (!status && !error) return null
   const connection = status?.connection
   const connected = connection?.planEnabled && !connection.needsSignIn
@@ -137,7 +137,7 @@ export function ChatGPTConnection({ onChanged, userId }: {
     {connected && <p className="field-help">Connected as {connection.email ?? connection.name ?? 'ChatGPT account'}.</p>}
     {revocationPending && <p className="field-help">Study AI cannot use this connection. ChatGPT has not confirmed revocation; retry below or revoke Study AI access in ChatGPT settings.</p>}
     {connected && <p className="field-help" aria-live="polite">{connection.contextApproved
-      ? 'Study requests are allowed for this connection. Select and save a ChatGPT model below to use it.'
+      ? 'Study requests are allowed for this connection.'
       : 'Approve study requests to use this connection in conversations.'}</p>}
     <div className="plan-actions">
       {status?.available && !connected && !revocationPending && <button type="button" className="button chatgpt-continue" data-oai-siwc-button="" disabled={switching} onClick={() => void connect()}>

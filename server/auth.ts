@@ -20,6 +20,7 @@ export interface Account {
   email: string | null;
   name: string;
   settings: Record<string, unknown>;
+  chatgpt_account?: boolean;
 }
 
 function digest(token: string) {
@@ -39,7 +40,7 @@ export const cookieOptions = {
   path: '/',
 };
 
-async function newLogin(db: Database, accountId: string, oldToken: string | null = null) {
+export async function newLogin(db: Database, accountId: string, oldToken: string | null = null) {
   const token = randomBytes(32).toString('hex');
   if (oldToken) await db.query('DELETE FROM login_sessions WHERE token_hash=$1', [digest(oldToken)]);
   await db.query(`DELETE FROM login_sessions WHERE token_hash IN (
@@ -50,7 +51,7 @@ async function newLogin(db: Database, accountId: string, oldToken: string | null
   return token;
 }
 
-function cookie(res: Response, token: string) {
+export function setLoginCookie(res: Response, token: string) {
   res.cookie(cookieName, token, { ...cookieOptions, maxAge: days * 86_400_000 });
 }
 
@@ -58,10 +59,18 @@ export async function existingAccount(req: Request): Promise<Account | undefined
   const token = tokenFrom(req);
   if (!token) return undefined;
   const result = await pool.query<Account>(
-    'SELECT u.id,u.email,u.name,u.settings FROM users u JOIN login_sessions s ON s.user_id=u.id WHERE s.token_hash=$1 AND s.expires_at>now()',
+    `SELECT u.id,u.email,u.name,u.settings,u.chatgpt_subject IS NOT NULL AS chatgpt_account
+     FROM users u JOIN login_sessions s ON s.user_id=u.id WHERE s.token_hash=$1 AND s.expires_at>now()`,
     [digest(token)],
   );
   return result.rows[0];
+}
+
+export async function lockLoginSession(db: Database, accountId: string, token: string) {
+  const result = await db.query(
+    'SELECT 1 FROM login_sessions WHERE user_id=$1 AND token_hash=$2 AND expires_at>now() FOR UPDATE',
+    [accountId, digest(token)]);
+  return result.rowCount === 1;
 }
 
 export async function requireAccount(req: Request, res: Response, next: NextFunction) {
@@ -74,8 +83,15 @@ export async function requireAccount(req: Request, res: Response, next: NextFunc
   next();
 }
 
+export function isGuestAccount(account: Account) {
+  return account.email === null && !account.chatgpt_account;
+}
+
 export function viewAccount(account: Account) {
-  return { id: account.id, email: account.email, name: account.name, isGuest: account.email === null };
+  return {
+    id: account.id, email: account.email, name: account.name, isGuest: isGuestAccount(account),
+    ...(account.chatgpt_account ? { chatgptLinked: true as const } : {}),
+  };
 }
 
 export function guestWorkspacesEnabled() {
@@ -95,7 +111,7 @@ export async function createGuest(req: Request, res: Response) {
     const token = await newLogin(db, account.id);
     return { account, token };
   });
-  cookie(res, result.token);
+  setLoginCookie(res, result.token);
   res.status(201).json(viewAccount(result.account));
 }
 
@@ -108,13 +124,14 @@ export async function register(req: Request, res: Response) {
   const { email, password, name } = credentials.parse(req.body);
   const passwordHash = await hashPassword(password);
   const guest = await existingAccount(req);
+  const claimingGuest = guest !== undefined && isGuestAccount(guest);
   const { account, token } = await storageTransaction(async (db) => {
     const userName = name ?? email.split('@')[0].slice(0, 60);
     const values = [email, userName, passwordHash];
-    const { rows: [claimed] } = guest?.email === null
-      ? await db.query<Account>('UPDATE users SET email=$1,name=$2,password_hash=$3 WHERE id=$4 AND email IS NULL RETURNING id,email,name,settings', [...values, guest.id])
+    const { rows: [claimed] } = claimingGuest
+      ? await db.query<Account>('UPDATE users SET email=$1,name=$2,password_hash=$3 WHERE id=$4 AND email IS NULL AND chatgpt_subject IS NULL RETURNING id,email,name,settings', [...values, guest.id])
       : { rows: [] };
-    if (guest?.email === null && !claimed) {
+    if (claimingGuest && !claimed) {
       return { account: null, token: null };
     }
     const account = claimed ?? (await db.query<Account>(
@@ -127,14 +144,14 @@ export async function register(req: Request, res: Response) {
     res.status(409).json({ error: 'This workspace is already linked to an account. Sign in to continue.' });
     return;
   }
-  cookie(res, token);
+  setLoginCookie(res, token);
   res.status(201).json(viewAccount(account));
 }
 
 export async function login(req: Request, res: Response) {
   const { email, password } = credentials.parse(req.body);
   const { rows: [account] } = await pool.query<Account & { password_hash: string }>(
-    'SELECT id,email,name,settings,password_hash FROM users WHERE email=$1',
+    'SELECT id,email,name,settings,password_hash,chatgpt_subject IS NOT NULL AS chatgpt_account FROM users WHERE email=$1',
     [email],
   );
   const stored = account?.password_hash ?? '8a12b225d8816bdd4fec2faef968cb9acb98d2b83f4416cb5:' + '0'.repeat(128);
@@ -146,7 +163,7 @@ export async function login(req: Request, res: Response) {
     return;
   }
   const token = await storageTransaction((db) => newLogin(db, account.id, tokenFrom(req)));
-  cookie(res, token);
+  setLoginCookie(res, token);
   res.json(viewAccount(account));
 }
 

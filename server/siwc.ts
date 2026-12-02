@@ -1,9 +1,13 @@
-import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { Router, type Request } from 'express';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { ReasoningEffort } from '../shared/protocol';
-import { pool, transaction, type Database } from './db.js';
+import { cookieOptions, existingAccount, lockLoginSession, newLogin, rateLimit, setLoginCookie, tokenFrom } from './auth.js';
+import { pool, storageTransaction, transaction, type Database } from './db.js';
 import { accountFrom, HttpError, uuid } from './http.js';
 import {
   authorizationUrl, credentialsFromGrant, discoverPlanModels, exchangeCode, GrantError, hasPlanAccess, issuedClientId,
@@ -21,6 +25,12 @@ type Connection = {
   id: string; user_id: string; client_id: string; sealed_profile: string;
   models: unknown; active: boolean;
 };
+type Authorization = {
+  clientId: string;
+  profile: Profile;
+  models: Awaited<ReturnType<typeof discoverPlanModels>>;
+};
+type Registration = NonNullable<Parameters<typeof authorizationUrl>[3]> & { accountSubject?: string };
 
 const columns = 'id,user_id,client_id,sealed_profile,models,active';
 const callbackPath = '/auth/callback';
@@ -30,22 +40,63 @@ const activeAccountChanged = 'The active ChatGPT account changed. Reopen AI prov
 const pending = new Map<string, () => void>();
 const notices = new Map<string, { message: string; expiresAt: number }>();
 const issuedDuringRetry = new Map<string, { clientId: string; expiresAt: number }>();
+const keyFile = fileURLToPath(new URL('../.env.siwc-key', import.meta.url));
+const keyPattern = /^[a-f0-9]{64}$/i;
+let automaticKey: Buffer | null | undefined;
+
+function readOrCreateKeyFile() {
+  try {
+    return readFileSync(keyFile, 'utf8').trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+
+  const directory = mkdtempSync(keyFile + '-');
+  const temporaryKey = join(directory, 'key');
+  try {
+    writeFileSync(temporaryKey, randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o600 });
+    // Publish the complete file without replacing a key another process created.
+    try {
+      linkSync(temporaryKey, keyFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    return readFileSync(keyFile, 'utf8').trim();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function credentialKey() {
+  const configured = process.env.SIWC_TOKEN_KEY?.trim();
+  if (configured) return keyPattern.test(configured) ? Buffer.from(configured, 'hex') : null;
+  if (automaticKey === undefined) {
+    try {
+      const value = readOrCreateKeyFile();
+      automaticKey = keyPattern.test(value) ? Buffer.from(value, 'hex') : null;
+    } catch (error) {
+      automaticKey = null;
+      console.error('Could not load the local ChatGPT credential key', (error as NodeJS.ErrnoException).code ?? '');
+    }
+  }
+  return automaticKey;
+}
 
 export function localPlanOrigin() {
-  if (process.env.SIWC_ENABLED !== 'true' || !/^[a-f0-9]{64}$/i.test(process.env.SIWC_TOKEN_KEY ?? '')) return null;
+  if (process.env.SIWC_ENABLED && process.env.SIWC_ENABLED !== 'true') return null;
   if ((process.env.HOST || '127.0.0.1') !== '127.0.0.1' || (process.env.WEB_HOST || '127.0.0.1') !== '127.0.0.1') return null;
   if (Number(process.env.TRUST_PROXY_HOPS || 0) !== 0) return null;
   const port = Number(process.env.WEB_PORT || 5173);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
   const origin = 'http://127.0.0.1' + (port === 80 ? '' : ':' + port);
   if (process.env.APP_ORIGIN && process.env.APP_ORIGIN.replace(/\/$/, '') !== origin) return null;
-  return origin;
+  return credentialKey() ? origin : null;
 }
 
 function key() {
-  const value = process.env.SIWC_TOKEN_KEY;
-  if (!value || !/^[a-f0-9]{64}$/i.test(value)) throw new HttpError(503, 'Set a Study AI ChatGPT credential key before connecting.');
-  return Buffer.from(value, 'hex');
+  const value = credentialKey();
+  if (!value) throw new HttpError(503, 'Study AI could not load its ChatGPT credential key.');
+  return value;
 }
 
 function associatedData(userId: string, clientId: string) {
@@ -191,8 +242,16 @@ export async function refreshSiwcModels(userId: string) {
   return models;
 }
 
-async function accountLock(db: Database, userId: string) {
-  await db.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', ['study-ai-siwc:' + userId]);
+async function accountLock(db: Database, userId: string, wait = true) {
+  const key = 'study-ai-siwc:' + userId;
+  if (wait) {
+    await db.query('SELECT pg_advisory_xact_lock(hashtext($1)::bigint)', [key]);
+    return;
+  }
+  // Account deletion can hold this lock while waiting for the storage lock.
+  const { rows: [{ acquired }] } = await db.query<{ acquired: boolean }>(
+    'SELECT pg_try_advisory_xact_lock(hashtext($1)::bigint) AS acquired', [key]);
+  if (!acquired) throw new HttpError(409, 'Another change to this ChatGPT connection is in progress. Try again.');
 }
 
 async function revocationResult(row: Connection) {
@@ -231,28 +290,43 @@ export async function deleteAccountAfterSiwcRevocation(userId: string) {
   });
 }
 
-async function saveAuthorization(userId: string, clientId: string, profile: Profile, models: unknown, stillActive: () => boolean) {
-  await transaction(async db => {
-    await accountLock(db, userId);
-    if (!stillActive()) throw new HttpError(409, 'This ChatGPT sign-in was canceled.');
-    const { rows: [existing] } = await db.query<Connection>(
-      `SELECT ${columns} FROM siwc_connections WHERE user_id=$1 AND client_id=$2 FOR UPDATE`, [userId, clientId]);
-    const previous = existing && openSiwcProfile(existing);
-    if (previous && previous.subject !== profile.subject) {
-      throw new HttpError(422, 'Choose the ChatGPT account originally associated with this connection.');
-    }
-    const { rows: [{ count }] } = await db.query<{ count: number }>('SELECT count(*)::int AS count FROM siwc_connections WHERE user_id=$1', [userId]);
-    if (!existing && count >= 12) throw new HttpError(409, 'This workspace already has 12 saved ChatGPT connections.');
-    await db.query('UPDATE siwc_connections SET active=false WHERE user_id=$1 AND active', [userId]);
-    await db.query(
-      `INSERT INTO siwc_connections(user_id,client_id,sealed_profile,models,active) VALUES($1,$2,$3,$4::jsonb,true)
-       ON CONFLICT (user_id,client_id) DO UPDATE SET sealed_profile=excluded.sealed_profile,models=excluded.models,active=true`,
-      [userId, clientId, sealSiwcProfile({ ...profile, contextApprovedAt: previous?.contextApprovedAt }, userId, clientId), JSON.stringify(models)]);
-  });
+async function saveAuthorization(
+  db: Database, userId: string, authorization: Authorization,
+  { stillActive, waitForLock = true, approveStudyContext = false }: {
+    stillActive?: () => boolean; waitForLock?: boolean; approveStudyContext?: boolean;
+  } = {},
+) {
+  const { clientId, profile } = authorization;
+  await accountLock(db, userId, waitForLock);
+  if (stillActive && !stillActive()) throw new HttpError(409, 'This ChatGPT sign-in was canceled.');
+  const { rows: [existing] } = await db.query<Connection>(
+    `SELECT ${columns} FROM siwc_connections WHERE user_id=$1 AND client_id=$2 FOR UPDATE`, [userId, clientId]);
+  const previous = existing && openSiwcProfile(existing);
+  if (previous && previous.subject !== profile.subject) {
+    throw new HttpError(422, 'Choose the ChatGPT account originally associated with this connection.');
+  }
+  if (previous?.revocationPendingAt !== undefined) throw new HttpError(409, 'Retry the pending ChatGPT disconnect before reconnecting.');
+  const { rows: [{ count }] } = await db.query<{ count: number }>('SELECT count(*)::int AS count FROM siwc_connections WHERE user_id=$1', [userId]);
+  if (!existing && count >= 12) throw new HttpError(409, 'This workspace already has 12 saved ChatGPT connections.');
+  const planAuthorized = hasPlanAccess(profile.credentials);
+  const models = planAuthorized && !authorization.models.length && existing
+    ? modelsFor(existing) : authorization.models;
+  const contextApprovedAt = previous?.contextApprovedAt
+    ?? (approveStudyContext && planAuthorized ? Date.now() : undefined);
+  await db.query('UPDATE siwc_connections SET active=false WHERE user_id=$1 AND active', [userId]);
+  await db.query(
+    `INSERT INTO siwc_connections(user_id,client_id,sealed_profile,models,active) VALUES($1,$2,$3,$4::jsonb,true)
+     ON CONFLICT (user_id,client_id) DO UPDATE SET sealed_profile=excluded.sealed_profile,models=excluded.models,active=true`,
+    [userId, clientId, sealSiwcProfile({ ...profile, contextApprovedAt }, userId, clientId), JSON.stringify(models)]);
+  return models;
 }
 
 function stateMatches(value: string | null, expected: string) {
   return value !== null && /^[a-zA-Z0-9_-]{43}$/u.test(value) && timingSafeEqual(Buffer.from(value), Buffer.from(expected));
+}
+
+function accountSubject(subject: string) {
+  return createHash('sha256').update('https://auth.openai.com\0' + subject).digest('hex');
 }
 
 function singleParam(params: URLSearchParams, name: string) {
@@ -283,9 +357,15 @@ function pruneState() {
   for (const [id, retry] of issuedDuringRetry) if (retry.expiresAt <= Date.now()) issuedDuringRetry.delete(id);
 }
 
-async function startOAuth(userId: string, localOrigin: string, selection: { connectionId?: string; newConnection?: boolean }) {
+async function startOAuth(
+  flowId: string,
+  localOrigin: string,
+  registration: () => Promise<Registration | undefined>,
+  complete: (authorization: Authorization, stillActive: () => boolean) => Promise<void>,
+  successTitle = 'ChatGPT connected to Study AI.',
+) {
   pruneState();
-  if (pending.has(userId)) throw new HttpError(409, 'Complete or cancel the ChatGPT sign-in already in progress.');
+  if (pending.has(flowId)) throw new HttpError(409, 'Complete or cancel the ChatGPT sign-in already in progress.');
   if (pending.size >= 24) throw new HttpError(503, 'Try connecting your ChatGPT account again shortly.');
   let used = false;
   let redirectUri = '';
@@ -293,16 +373,17 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
   const exchange = new AbortController();
   const attempt = newOAuthAttempt();
   const cancel = () => {
-    if (pending.get(userId) === cancel) pending.delete(userId);
+    if (pending.get(flowId) === cancel) pending.delete(flowId);
     if (timer) clearTimeout(timer);
     exchange.abort();
     server.close();
   };
-  const stillActive = () => pending.get(userId) === cancel;
+  const stillActive = () => pending.get(flowId) === cancel;
   let exchangeClientId: string | undefined;
+  let saved: Registration | undefined;
   const server = createServer((req, res) => { void finish(req, res); });
-  pending.set(userId, cancel);
-  notices.delete(userId);
+  pending.set(flowId, cancel);
+  notices.delete(flowId);
 
   async function finish(req: IncomingMessage, res: ServerResponse) {
     if (!redirectUri || !req.url?.startsWith('/')) {
@@ -340,18 +421,21 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
       const grant = await exchangeCode(client.data, code, attempt.verifier, redirectUri, exchange.signal);
       if (!grant.id_token) throw new HttpError(422, 'ChatGPT did not provide a verified account identity.');
       const identity = await verifiedIdentity(grant.id_token, client.data, attempt.nonce);
+      if (saved?.accountSubject && saved.accountSubject !== accountSubject(identity.subject)) {
+        throw new HttpError(422, 'Choose the ChatGPT account originally used to sign in to this workspace.');
+      }
       const credentials = credentialsFromGrant(grant);
       // A successful OAuth grant remains usable even if model discovery is temporarily unavailable.
       const models = hasPlanAccess(credentials) ? await discoverPlanModels(credentials.accessToken).catch(() => []) : [];
-      await saveAuthorization(userId, client.data, { ...identity, credentials }, models, stillActive);
-      issuedDuringRetry.delete(userId);
-      htmlReply(res, 200, 'ChatGPT connected to Study AI.', localOrigin);
+      await complete({ clientId: client.data, profile: { ...identity, credentials }, models }, stillActive);
+      issuedDuringRetry.delete(flowId);
+      htmlReply(res, 200, successTitle, localOrigin);
     } catch (error) {
       if (stillActive()) {
         if (error instanceof GrantError && error.code === 'invalid_grant' && exchangeClientId) {
-          issuedDuringRetry.set(userId, { clientId: exchangeClientId, expiresAt: Date.now() + flowLifetime });
+          issuedDuringRetry.set(flowId, { clientId: exchangeClientId, expiresAt: Date.now() + flowLifetime });
         }
-        notices.set(userId, {
+        notices.set(flowId, {
           message: error instanceof HttpError ? error.message : 'ChatGPT sign-in could not complete. Please start again.',
           expiresAt: Date.now() + flowLifetime,
         });
@@ -364,19 +448,8 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
 
   try {
     const hostId = await installationHostId();
-    const { rows: savedConnections } = await pool.query<Connection>(
-      `SELECT ${columns} FROM siwc_connections WHERE user_id=$1 ORDER BY created_at`, [userId]);
-    const savedProfiles = savedConnections.map(row => ({ row, profile: openSiwcProfile(row) }));
-    if (savedProfiles.some(({ profile }) => profile.revocationPendingAt !== undefined)) {
-      throw new HttpError(409, 'Retry the pending ChatGPT disconnect before connecting another account.');
-    }
-    const saved = selection.connectionId
-      ? savedProfiles.find(({ row }) => row.id === selection.connectionId)
-      : savedProfiles.find(({ row }) => row.active);
-    const row = selection.newConnection ? undefined : saved?.row;
-    if (selection.connectionId && !row) throw new HttpError(404, 'This ChatGPT connection was not found.');
-    const profile = selection.newConnection ? undefined : saved?.profile;
-    exchangeClientId = row?.client_id ?? (!selection.newConnection ? temporaryState(issuedDuringRetry, userId)?.clientId : undefined);
+    saved = await registration();
+    exchangeClientId = saved?.clientId;
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', () => { server.removeListener('error', reject); resolve(); });
@@ -386,17 +459,34 @@ async function startOAuth(userId: string, localOrigin: string, selection: { conn
     redirectUri = 'http://127.0.0.1:' + address.port + callbackPath;
     server.unref();
     timer = setTimeout(() => {
-      if (stillActive()) notices.set(userId, { message: 'ChatGPT sign-in expired. Try again.', expiresAt: Date.now() + flowLifetime });
+      if (stillActive()) notices.set(flowId, { message: 'ChatGPT sign-in expired. Try again.', expiresAt: Date.now() + flowLifetime });
       cancel();
     }, flowLifetime);
     timer.unref();
-    return authorizationUrl(attempt, hostId, redirectUri, exchangeClientId ? {
-      clientId: exchangeClientId, email: profile?.email, reconsent: !!profile?.credentials && !hasPlanAccess(profile.credentials),
-    } : undefined);
+    return authorizationUrl(attempt, hostId, redirectUri, saved);
   } catch (error) {
     cancel();
     throw error;
   }
+}
+
+async function connectionRegistration(userId: string, selection: { connectionId?: string; newConnection?: boolean }) {
+  const { rows: savedConnections } = await pool.query<Connection>(
+    `SELECT ${columns} FROM siwc_connections WHERE user_id=$1 ORDER BY created_at`, [userId]);
+  const savedProfiles = savedConnections.map(row => ({ row, profile: openSiwcProfile(row) }));
+  if (savedProfiles.some(({ profile }) => profile.revocationPendingAt !== undefined)) {
+    throw new HttpError(409, 'Retry the pending ChatGPT disconnect before connecting another account.');
+  }
+  if (selection.newConnection) return undefined;
+  const saved = selection.connectionId
+    ? savedProfiles.find(({ row }) => row.id === selection.connectionId)
+    : savedProfiles.find(({ row }) => row.active);
+  if (selection.connectionId && !saved) throw new HttpError(404, 'This ChatGPT connection was not found.');
+  const clientId = saved?.row.client_id ?? temporaryState(issuedDuringRetry, userId)?.clientId;
+  return clientId ? {
+    clientId, email: saved?.profile.email,
+    reconsent: !!saved?.profile.credentials && !hasPlanAccess(saved.profile.credentials),
+  } : undefined;
 }
 
 function localMutation(req: Request) {
@@ -405,6 +495,225 @@ function localMutation(req: Request) {
   if (req.get('origin') !== origin) throw new HttpError(403, 'Open Study AI from its 127.0.0.1 address to connect ChatGPT.');
   return origin;
 }
+
+const loginCookie = 'study_chatgpt_attempt';
+const savedLoginCookie = 'study_chatgpt_registration';
+const loginCookieOptions = { ...cookieOptions, sameSite: 'strict' as const, path: '/api/auth/chatgpt' };
+type LinkTarget = { accountId: string; sessionToken: string };
+type LoginAttempt = {
+  authorization?: Authorization;
+  finishing?: boolean;
+  linkTarget?: LinkTarget;
+  approveStudyContext: boolean;
+  timer: NodeJS.Timeout;
+  expiresAt: number;
+};
+const loginAttempts = new Map<string, LoginAttempt>();
+
+function cookieValue(req: Request, name: string) {
+  return req.headers.cookie?.split(';').map(part => part.trim()).find(part => part.startsWith(name + '='))?.slice(name.length + 1);
+}
+
+function loginFlow(req: Request) {
+  const token = cookieValue(req, loginCookie);
+  return token && /^[a-f0-9]{64}$/.test(token) ? 'login:' + token : '';
+}
+
+function attemptFor(req: Request, flowId: string) {
+  const attempt = loginAttempts.get(flowId);
+  if (attempt?.linkTarget && attempt.linkTarget.sessionToken !== tokenFrom(req)) return undefined;
+  return attempt;
+}
+
+function savedLoginSignature(accountId: string) {
+  return createHmac('sha256', key()).update('study-ai-chatgpt-login:' + accountId).digest('base64url');
+}
+
+async function savedLoginRegistration(req: Request): Promise<Registration | undefined> {
+  const value = cookieValue(req, savedLoginCookie);
+  const parts = value?.split('.');
+  if (!parts || parts.length !== 2 || !uuid.safeParse(parts[0]).success || !stateMatches(parts[1], savedLoginSignature(parts[0]))) return;
+  const { rows: [account] } = await pool.query<{ chatgpt_login_client_id: string; chatgpt_subject: string }>(
+    'SELECT chatgpt_login_client_id,chatgpt_subject FROM users WHERE id=$1 AND chatgpt_subject IS NOT NULL', [parts[0]]);
+  if (account) return { clientId: account.chatgpt_login_client_id, reconsent: false, accountSubject: account.chatgpt_subject };
+}
+
+function clearLoginAttempt(flowId: string) {
+  const attempt = loginAttempts.get(flowId);
+  if (attempt) clearTimeout(attempt.timer);
+  loginAttempts.delete(flowId);
+  pending.get(flowId)?.();
+  notices.delete(flowId);
+  issuedDuringRetry.delete(flowId);
+}
+
+function rememberLogin(res: Response, accountId: string) {
+  res.cookie(savedLoginCookie, accountId + '.' + savedLoginSignature(accountId), { ...loginCookieOptions, maxAge: 90 * 86_400_000 });
+}
+
+async function finishLogin(req: Request, res: Response, authorization: Authorization, approveStudyContext: boolean) {
+  const subject = accountSubject(authorization.profile.subject);
+  const name = authorization.profile.name?.trim().slice(0, 60) || 'ChatGPT learner';
+  const { id, token } = await storageTransaction(async db => {
+    const { rows: [account] } = await db.query<{ id: string; settings: { provider?: { id?: string; model?: string } } }>(
+      `INSERT INTO users(name,chatgpt_subject,chatgpt_login_client_id) VALUES($1,$2,$3)
+       ON CONFLICT (chatgpt_subject) DO UPDATE SET chatgpt_login_client_id=excluded.chatgpt_login_client_id
+       RETURNING id,settings`, [name, subject, authorization.clientId]);
+    const models = await saveAuthorization(db, account.id, authorization, { waitForLock: false, approveStudyContext });
+    const saved = account.settings.provider;
+    if (models.length && !(saved?.id === 'chatgpt' && models.some(model => model.id === saved.model))) {
+      await db.query("UPDATE users SET settings=jsonb_set(settings,'{provider}',$2::jsonb) WHERE id=$1",
+        [account.id, JSON.stringify({ id: 'chatgpt', model: models[0].id })]);
+    } else if (!models.length && saved?.id === 'chatgpt') {
+      await db.query("UPDATE users SET settings=settings-'provider' WHERE id=$1", [account.id]);
+    }
+    return { id: account.id, token: await newLogin(db, account.id, tokenFrom(req)) };
+  });
+  setLoginCookie(res, token);
+  rememberLogin(res, id);
+}
+
+async function closeEmptyWorkspace(db: Database, other: { id: string; email: string | null }, transfer: boolean) {
+  const conflict = 'This ChatGPT account is already linked to a different Study AI workspace.';
+  if (other.email !== null) throw new HttpError(409, conflict);
+  const { rows: [{ present }] } = await db.query<{ present: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM study_sessions WHERE user_id=$1
+      UNION ALL SELECT 1 FROM projects WHERE user_id=$1
+      UNION ALL SELECT 1 FROM notes WHERE user_id=$1
+      UNION ALL SELECT 1 FROM materials WHERE user_id=$1
+      UNION ALL SELECT 1 FROM concepts WHERE user_id=$1
+    ) AS present`, [other.id]);
+  if (present) throw new HttpError(409, conflict);
+  if (!transfer) {
+    throw new HttpError(409, 'Confirm moving ChatGPT sign-in from the empty workspace.', 'chatgpt_empty_workspace');
+  }
+  await accountLock(db, other.id, false);
+  await db.query('DELETE FROM users WHERE id=$1', [other.id]);
+}
+
+async function finishLink(res: Response, target: LinkTarget, authorization: Authorization, transfer: boolean) {
+  const subject = accountSubject(authorization.profile.subject);
+  const { accountId, sessionToken } = target;
+  await storageTransaction(async db => {
+    if (!await lockLoginSession(db, accountId, sessionToken)) {
+      throw new HttpError(401, 'Sign in to your Study AI account again before linking ChatGPT.');
+    }
+    const { rows: [other] } = await db.query<{ id: string; email: string | null }>(
+      'SELECT id,email FROM users WHERE chatgpt_subject=$1', [subject]);
+    if (other && other.id !== accountId) {
+      await closeEmptyWorkspace(db, other, transfer);
+    }
+    const linked = await db.query(
+      `UPDATE users SET chatgpt_subject=$2, chatgpt_login_client_id=$3
+       WHERE id=$1 AND email IS NOT NULL AND (chatgpt_subject IS NULL OR chatgpt_subject=$2)`,
+      [accountId, subject, authorization.clientId]);
+    if (!linked.rowCount) throw new HttpError(409, 'This Study AI account is already linked to a different ChatGPT account.');
+    await saveAuthorization(db, accountId, authorization, { waitForLock: false });
+  });
+  rememberLogin(res, accountId);
+}
+
+export const siwcAuthRoutes = Router();
+siwcAuthRoutes.get('/auth/chatgpt', (_req, res) => {
+  res.json({ available: localPlanOrigin() !== null });
+});
+
+siwcAuthRoutes.post('/auth/chatgpt/start', rateLimit(15, 60_000), async (req, res) => {
+  const origin = localMutation(req);
+  const { link, approveStudyContext } = z.object({
+    link: z.boolean().optional(),
+    approveStudyContext: z.boolean().optional(),
+  }).parse(req.body ?? {});
+  const account = await existingAccount(req);
+  let linkTarget: LinkTarget | undefined;
+  if (link) {
+    const sessionToken = tokenFrom(req);
+    if (!account || !sessionToken) throw new HttpError(401, 'Sign in to Study AI before linking ChatGPT.');
+    if (account.email === null || account.chatgpt_account) {
+      throw new HttpError(409, 'Linking is available for an email account that has no ChatGPT sign-in yet.');
+    }
+    linkTarget = { accountId: account.id, sessionToken };
+  } else if (account) {
+    throw new HttpError(409, 'Sign out of Study AI before signing in with ChatGPT.');
+  }
+  const previous = loginFlow(req);
+  const previousAttempt = attemptFor(req, previous);
+  if (previousAttempt && (pending.has(previous) || previousAttempt.finishing)) {
+    throw new HttpError(409, 'Complete or cancel the ChatGPT sign-in already in progress.');
+  }
+  const retryClientId = previousAttempt && !!previousAttempt.linkTarget === !!linkTarget
+    ? temporaryState(issuedDuringRetry, previous)?.clientId : undefined;
+  if (!loginAttempts.get(previous)?.finishing) clearLoginAttempt(previous);
+  if (loginAttempts.size >= 24) throw new HttpError(503, 'Try signing in with ChatGPT again shortly.');
+  const token = randomBytes(32).toString('hex');
+  const flowId = 'login:' + token;
+  const timer = setTimeout(() => {
+    if (!loginAttempts.get(flowId)?.finishing) clearLoginAttempt(flowId);
+  }, flowLifetime);
+  timer.unref();
+  const attempt: LoginAttempt = {
+    timer, expiresAt: Date.now() + flowLifetime, linkTarget, approveStudyContext: !link && approveStudyContext === true,
+  };
+  loginAttempts.set(flowId, attempt);
+  try {
+    const registration = async () => (linkTarget ? undefined : await savedLoginRegistration(req))
+      ?? (retryClientId ? { clientId: retryClientId, reconsent: false } : undefined);
+    const url = await startOAuth(flowId, origin, registration, async (authorization, stillActive) => {
+      if (!stillActive() || loginAttempts.get(flowId) !== attempt) throw new HttpError(409, 'This ChatGPT sign-in expired.');
+      attempt.authorization = authorization;
+    }, linkTarget ? 'ChatGPT authorization complete. Return to Study AI to finish linking.' : 'ChatGPT sign-in complete.');
+    res.cookie(loginCookie, token, { ...loginCookieOptions, maxAge: flowLifetime });
+    res.json({ authorizationUrl: url });
+  } catch (error) {
+    clearLoginAttempt(flowId);
+    throw error;
+  }
+});
+
+siwcAuthRoutes.get('/auth/chatgpt/status', async (req, res) => {
+  const flowId = localPlanOrigin() ? loginFlow(req) : '';
+  const attempt = attemptFor(req, flowId);
+  if (!attempt || (attempt.linkTarget && !(await existingAccount(req)))) {
+    res.json({ pending: false, ready: false });
+    return;
+  }
+  res.json({
+    pending: pending.has(flowId) || !!attempt.finishing, ready: !!attempt.authorization && !attempt.finishing,
+    error: temporaryState(notices, flowId)?.message, ...(attempt.linkTarget ? { linking: true } : {}),
+  });
+});
+
+siwcAuthRoutes.post('/auth/chatgpt/finish', async (req, res) => {
+  localMutation(req);
+  const { transfer = false } = z.object({ transfer: z.boolean().optional() }).parse(req.body ?? {});
+  const flowId = loginFlow(req);
+  const attempt = attemptFor(req, flowId);
+  if (!attempt?.authorization || attempt.finishing) throw new HttpError(409, 'Start a new ChatGPT sign-in to continue.');
+  attempt.finishing = true;
+  try {
+    if (attempt.linkTarget) {
+      await finishLink(res, attempt.linkTarget, attempt.authorization, transfer);
+    } else {
+      if (await existingAccount(req)) throw new HttpError(409, 'This browser is already signed in to Study AI.');
+      await finishLogin(req, res, attempt.authorization, attempt.approveStudyContext);
+    }
+    clearLoginAttempt(flowId);
+    res.clearCookie(loginCookie, loginCookieOptions).status(204).end();
+  } finally {
+    attempt.finishing = false;
+    if (Date.now() >= attempt.expiresAt) clearLoginAttempt(flowId);
+  }
+});
+
+siwcAuthRoutes.post('/auth/chatgpt/cancel', (req, res) => {
+  localMutation(req);
+  const flowId = loginFlow(req);
+  const attempt = attemptFor(req, flowId);
+  if (attempt?.finishing) throw new HttpError(409, 'ChatGPT sign-in is already completing.');
+  if (attempt) clearLoginAttempt(flowId);
+  res.clearCookie(loginCookie, loginCookieOptions).status(204).end();
+});
 
 export const siwcRoutes = Router();
 siwcRoutes.get('/siwc', async (_req, res) => {
@@ -423,7 +732,11 @@ siwcRoutes.post('/siwc/start', async (req, res) => {
   const origin = localMutation(req);
   const input = z.object({ connectionId: uuid.optional(), newConnection: z.boolean().optional() }).parse(req.body ?? {});
   if (input.connectionId && input.newConnection) throw new HttpError(400, 'Choose a saved or a new ChatGPT connection.');
-  res.json({ authorizationUrl: await startOAuth(accountFrom(res).id, origin, input) });
+  const userId = accountFrom(res).id;
+  const url = await startOAuth(userId, origin, () => connectionRegistration(userId, input), async (authorization, stillActive) => {
+    await transaction(db => saveAuthorization(db, userId, authorization, { stillActive }));
+  });
+  res.json({ authorizationUrl: url });
 });
 
 siwcRoutes.post('/siwc/cancel', (req, res) => {

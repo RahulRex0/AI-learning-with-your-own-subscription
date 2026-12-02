@@ -50,8 +50,20 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     SIWC_TOKEN_KEY: randomBytes(32).toString('hex'),
     OPENAI_API_KEY: 'this-key-must-not-be-used',
   });
-  const [{ migrate, pool }, { openSiwcProfile, sealSiwcProfile, siwcRoutes }, { getAccountProviderCatalog, resolveProvider, generate }, { conversationRoutes }, { workspaceRoutes }] = await Promise.all([
-    import('../server/db.js'), import('../server/siwc.js'), import('../server/providers.js'), import('../server/conversation.js'), import('../server/workspace.js'),
+  const [
+    { migrate, pool },
+    { openSiwcProfile, sealSiwcProfile, siwcAuthRoutes, siwcRoutes },
+    { getAccountProviderCatalog, resolveProvider, generate },
+    { conversationRoutes },
+    { workspaceEntry, workspaceRoutes },
+    { login, logout, register, requireAccount },
+  ] = await Promise.all([
+    import('../server/db.js'),
+    import('../server/siwc.js'),
+    import('../server/providers.js'),
+    import('../server/conversation.js'),
+    import('../server/workspace.js'),
+    import('../server/auth.js'),
   ]);
   t.after(() => pool.end());
   await migrate();
@@ -61,14 +73,19 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     "INSERT INTO study_sessions(user_id,title,mode) VALUES($1,'Plan approval','personal') RETURNING id", [owner.id]);
   const messagePath = '/sessions/' + session.id + '/messages';
   const app = express();
-  app.use(express.json(), (req, res, next) => {
+  app.use(express.json());
+  app.post('/api/auth/register', register);
+  app.post('/api/auth/login', login);
+  app.post('/api/auth/logout', logout);
+  app.use('/api', siwcAuthRoutes, workspaceEntry, requireAccount, workspaceRoutes, siwcRoutes, conversationRoutes);
+  app.use((req, res, next) => {
     const id = req.get('x-test-account');
     if (id !== owner.id && id !== outsider.id) { res.status(401).end(); return; }
     res.locals.account = { id, settings: {} };
     next();
   }, workspaceRoutes, siwcRoutes, conversationRoutes);
   const errors: ErrorRequestHandler = (error, _req, res, _next) => {
-    res.status(error.status ?? 500).json({ error: error.message });
+    res.status(error.status ?? 500).json({ error: error.message, code: error.code });
   };
   app.use(errors);
   const server = app.listen(0, '127.0.0.1');
@@ -84,6 +101,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   let revokeStatus = 200;
   const revokedClients: string[] = [];
   let refreshCount = 0;
+  let codeExchanges = 0;
   let inferenceCount = 0;
   const inferenceResponses: Response[] = [];
   const inferenceSignals: (AbortSignal | null | undefined)[] = [];
@@ -92,6 +110,9 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   const issuer = 'https://auth.openai.com';
   const api = 'https://api.openai.com/v1';
   const clientId = 'oaiapp_fixture';
+  let codeClientId = clientId;
+  let codeSubject = 'mock-confirmed-identity';
+  let codeEmail = 'fixture@example.test';
   const secondClientId = 'oaiapp_other_fixture';
   const accessOnlyClientId = 'oaiapp_access_fixture';
   const { publicKey, privateKey } = await generateKeyPair('RS256');
@@ -113,7 +134,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
         assert.ok(['refresh_token', 'access_token'].includes(form.get('token_type_hint') ?? ''));
         return new Response('', { status: revokeStatus });
       }
-      assert.equal(form.get('client_id'), clientId);
+      assert.equal(form.get('client_id'), form.get('grant_type') === 'refresh_token' ? clientId : codeClientId);
       assert.equal(url.pathname, '/api/accounts/oauth/token');
       assert.equal(form.get('resource'), api);
       if (form.get('grant_type') === 'refresh_token') {
@@ -124,11 +145,12 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
         return Response.json({ access_token: activeToken, refresh_token: 'mock-rotated-refresh', token_type: 'Bearer', expires_in: 3600, scope: grantedScopes });
       }
       assert.equal(form.get('grant_type'), 'authorization_code');
+      codeExchanges += 1;
       assert.equal(form.get('code'), 'mock-code');
       assert.equal(form.get('redirect_uri'), authorization.searchParams.get('redirect_uri'));
       assert.equal(createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url'), authorization.searchParams.get('code_challenge'));
-      const idToken = await new SignJWT({ email: 'fixture@example.test', name: 'Fixture Student', nonce: authorization.searchParams.get('nonce') })
-        .setProtectedHeader({ alg: 'RS256', kid: 'siwc-fixture' }).setIssuer(issuer).setAudience(clientId).setSubject('mock-confirmed-identity')
+      const idToken = await new SignJWT({ email: codeEmail, name: 'Fixture Student', nonce: authorization.searchParams.get('nonce') })
+        .setProtectedHeader({ alg: 'RS256', kid: 'siwc-fixture' }).setIssuer(issuer).setAudience(codeClientId).setSubject(codeSubject)
         .setIssuedAt().setExpirationTime('1 hour').sign(privateKey);
       return Response.json({ access_token: activeToken, refresh_token: 'mock-renewable', id_token: idToken, token_type: 'Bearer', expires_in: 3600, scope: grantedScopes });
     }
@@ -172,6 +194,15 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     method: options.method ?? 'GET', headers: { 'X-Test-Account': options.user ?? owner.id, Origin: options.origin ?? origin, 'Content-Type': 'application/json' },
     body: options.body ? JSON.stringify(options.body) : undefined, signal: AbortSignal.timeout(15_000),
   });
+  process.env.WEB_HOST = '0.0.0.0';
+  try {
+    const catalog = await getAccountProviderCatalog(owner.id);
+    assert.equal(catalog.find(provider => provider.id === 'chatgpt')?.enabled, false);
+    assert.deepEqual(await (await request('/siwc')).json(), { available: false, connections: [] });
+    assert.equal((await request('/siwc/start', { method: 'POST' })).status, 503);
+  } finally {
+    process.env.WEB_HOST = '127.0.0.1';
+  }
   assert.equal((await request('/siwc/start', { method: 'POST', origin: 'https://example.test' })).status, 403);
   const start = await request('/siwc/start', { method: 'POST', body: {} });
   assert.equal(start.status, 200);
@@ -483,7 +514,348 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   assert.equal((await request('/account', { method: 'DELETE' })).status, 204);
   assert.equal((await pool.query('SELECT 1 FROM users WHERE id=$1', [owner.id])).rowCount, 0);
 
+  const browser = (path: string, options: { cookie?: string; body?: object } = {}) => requester(base + '/api' + path, {
+    method: options.body ? 'POST' : 'GET',
+    headers: {
+      Origin: origin, 'Content-Type': 'application/json',
+      ...(options.cookie ? { Cookie: options.cookie } : {}),
+    },
+    body: options.body && JSON.stringify(options.body), signal: AbortSignal.timeout(15_000),
+  });
+  const responseCookie = (response: Response, name: string) =>
+    response.headers.getSetCookie().find(value => value.startsWith(name + '='))?.split(';')[0];
+  const usersCount = async () => (await pool.query<{ count: number }>('SELECT count(*)::int AS count FROM users')).rows[0].count;
+
+  type SignInAttempt = { cookie?: string; link?: boolean; approveStudyContext?: boolean };
+  async function begin({ cookie, link, approveStudyContext }: SignInAttempt = {}) {
+    const response = await browser('/auth/chatgpt/start', { cookie, body: { link, approveStudyContext } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const bindingHeader = response.headers.getSetCookie().find(value => value.startsWith('study_chatgpt_attempt='));
+    assert.ok(bindingHeader);
+    assert.match(bindingHeader, /;\s*HttpOnly(?:;|$)/i);
+    return { binding: bindingHeader.split(';')[0], url: new URL((await response.json()).authorizationUrl) };
+  }
+
+  async function authorize({ expectedClientId = 'dynamic_agent_client', ...attempt }: SignInAttempt & { expectedClientId?: string } = {}) {
+    const { cookie, link } = attempt;
+    const { binding, url } = await begin(attempt);
+    const flowCookie = cookie ? binding + '; ' + cookie : binding;
+    const status = await (await browser('/auth/chatgpt/status', { cookie: flowCookie })).json();
+    assert.equal(status.pending, true);
+    if (link) assert.equal(status.linking, true);
+    authorization = url;
+    assert.equal(authorization.origin, issuer);
+    assert.equal(authorization.searchParams.get('client_id'), expectedClientId);
+    const loginCallback = new URL(authorization.searchParams.get('redirect_uri')!);
+    loginCallback.searchParams.set('state', authorization.searchParams.get('state')!);
+    loginCallback.searchParams.set('code', 'mock-code');
+    if (expectedClientId === 'dynamic_agent_client') loginCallback.searchParams.set('client_id', codeClientId);
+    assert.equal((await requester(loginCallback)).status, 200);
+    const ready = await (await browser('/auth/chatgpt/status', { cookie: flowCookie })).json();
+    assert.equal(ready.ready, true);
+    if (link) assert.equal(ready.linking, true);
+    return binding;
+  }
+
+  async function complete(binding: string) {
+    const response = await browser('/auth/chatgpt/finish', { cookie: binding, body: {} });
+    assert.equal(response.status, 204, await response.clone().text());
+    const sessionHeader = response.headers.getSetCookie().find(value => value.startsWith('study_session='));
+    assert.ok(sessionHeader);
+    assert.match(sessionHeader, /;\s*HttpOnly(?:;|$)/i);
+    const savedRegistration = responseCookie(response, 'study_chatgpt_registration');
+    assert.ok(savedRegistration);
+    return { cookie: sessionHeader.split(';')[0], savedRegistration };
+  }
+
+  await t.test('signs into Study AI with the same ChatGPT grant that enables its default provider', async () => {
+    codeSubject = 'workspace-login-subject';
+    codeEmail = 'workspace-login@example.test';
+    codeClientId = 'oaiapp_workspace_fixture';
+    activeToken = 'mock-access';
+
+    const passwordAccountResponse = await browser('/auth/register', { body: { email: codeEmail, password: 'test-fixture-password' } });
+    assert.equal(passwordAccountResponse.status, 201);
+    const passwordAccount = await passwordAccountResponse.json();
+    const before = await usersCount();
+    const beforeInference = inferenceCount;
+    const beforeExchanges = codeExchanges;
+    const availability = await browser('/auth/chatgpt');
+    assert.equal(availability.status, 200);
+    assert.deepEqual(await availability.json(), { available: true });
+
+    const binding = await authorize();
+    assert.equal(await usersCount(), before, 'the callback alone must leave the workspace signed out');
+    assert.equal((await browser('/workspace', { cookie: binding })).status, 401);
+    const unboundStatus = await browser('/auth/chatgpt/status');
+    if (unboundStatus.ok) assert.equal((await unboundStatus.json()).ready, false);
+    assert.equal((await browser('/auth/chatgpt/finish', { body: {} })).ok, false);
+    const otherBrowser = await begin({ approveStudyContext: true });
+    assert.notEqual(otherBrowser.binding, binding);
+    assert.equal((await (await browser('/auth/chatgpt/status', { cookie: otherBrowser.binding })).json()).ready, false);
+    assert.equal((await browser('/auth/chatgpt/cancel', { cookie: otherBrowser.binding, body: {} })).status, 204);
+
+    const { cookie, savedRegistration } = await complete(binding);
+    const workspaceResponse = await browser('/workspace', { cookie });
+    assert.equal(workspaceResponse.status, 200);
+    const workspace = await workspaceResponse.json();
+    assert.equal(workspace.user.isGuest, false);
+    assert.equal(workspace.user.chatgptLinked, true);
+    assert.notEqual(workspace.user.id, passwordAccount.id);
+    assert.equal(workspace.settings.provider.id, 'chatgpt');
+    assert.equal(workspace.settings.provider.model, 'plan-model');
+    const plan = workspace.providers.find((provider: { id: string }) => provider.id === 'chatgpt');
+    assert.equal(plan.enabled, true);
+    assert.equal(plan.chatgptApproval.granted, false);
+    assert.equal(await usersCount(), before + 1);
+    assert.equal((await browser('/auth/chatgpt/finish', { cookie: binding, body: {} })).ok, false);
+
+    const sessionResponse = await browser('/sessions', { cookie, body: { title: 'ChatGPT login' } });
+    assert.equal(sessionResponse.status, 201);
+    const { id } = await sessionResponse.json();
+    const messagePath = '/sessions/' + id + '/messages';
+    const body = { content: 'Can you help me study?', consent: true };
+    assert.equal((await browser(messagePath, { cookie, body })).status, 403);
+    assert.equal(inferenceCount, beforeInference);
+    const consent = await browser('/siwc/approval', {
+      cookie, body: { connectionId: plan.chatgptApproval.connectionId, approved: true },
+    });
+    assert.equal(consent.status, 204);
+    const reply = await browser(messagePath, { cookie, body });
+    assert.equal(reply.status, 200);
+    assert.match(await reply.text(), /"type":"done"/);
+    assert.equal(inferenceCount, beforeInference + 1);
+    assert.equal(codeExchanges, beforeExchanges + 1);
+
+    const { cookie: returningCookie } = await complete(await authorize({
+      cookie: savedRegistration, expectedClientId: codeClientId, approveStudyContext: false,
+    }));
+    const returning = await (await browser('/workspace', { cookie: returningCookie })).json();
+    assert.equal(returning.user.id, workspace.user.id);
+    assert.equal(returning.user.chatgptLinked, true);
+    assert.equal(returning.settings.provider.id, 'chatgpt');
+    const returningPlan = returning.providers.find((provider: { id: string }) => provider.id === 'chatgpt');
+    assert.deepEqual(returningPlan.chatgptApproval, { ...plan.chatgptApproval, granted: true });
+    assert.equal(codeExchanges, beforeExchanges + 2);
+    assert.equal(await usersCount(), before + 1);
+
+    const pause = await browser('/siwc/approval', {
+      cookie: returningCookie, body: { connectionId: plan.chatgptApproval.connectionId, approved: false },
+    });
+    assert.equal(pause.status, 204);
+    const { cookie: pausedCookie } = await complete(await authorize({ cookie: savedRegistration, expectedClientId: codeClientId }));
+    const paused = await (await browser('/workspace', { cookie: pausedCookie })).json();
+    const pausedPlan = paused.providers.find((provider: { id: string }) => provider.id === 'chatgpt');
+    assert.deepEqual(pausedPlan.chatgptApproval, { ...plan.chatgptApproval, granted: false });
+    assert.equal((await browser(messagePath, { cookie: pausedCookie, body })).status, 403);
+    assert.equal(inferenceCount, beforeInference + 1);
+  });
+
+  await t.test('uses explicit sign-in consent for the first study request without another approval', async () => {
+    codeSubject = 'sign-in-study-context-subject';
+    codeEmail = 'sign-in-study-context@example.test';
+    codeClientId = 'oaiapp_sign_in_study_context';
+    activeToken = 'mock-access';
+
+    const beforeInference = inferenceCount;
+    const beforeExchanges = codeExchanges;
+    const { cookie } = await complete(await authorize({ approveStudyContext: true }));
+    const workspace = await (await browser('/workspace', { cookie })).json();
+    assert.equal(workspace.settings.provider.id, 'chatgpt');
+    assert.equal(workspace.settings.provider.model, 'plan-model');
+    const plan = workspace.providers.find((provider: { id: string }) => provider.id === 'chatgpt');
+    assert.equal(plan.enabled, true);
+    assert.equal(plan.chatgptApproval.granted, true);
+
+    const session = await browser('/sessions', { cookie, body: { title: 'Study with approved context' } });
+    assert.equal(session.status, 201);
+    const { id } = await session.json();
+    const reply = await browser('/sessions/' + id + '/messages', {
+      cookie, body: { content: 'Help me understand this concept.' },
+    });
+    assert.equal(reply.status, 200);
+    assert.match(await reply.text(), /"type":"done"/);
+    assert.equal(inferenceCount, beforeInference + 1);
+    assert.equal(codeExchanges, beforeExchanges + 1);
+  });
+
+  await t.test('links ChatGPT to the explicitly authenticated password workspace and retains its history', async () => {
+    codeSubject = 'explicitly-linked-subject';
+    codeEmail = 'chatgpt-owner@example.test';
+    codeClientId = 'oaiapp_linked_workspace';
+    activeToken = 'mock-access';
+    const credentials = { email: 'existing-workspace@example.test', password: 'test-fixture-password' };
+    assert.notEqual(credentials.email, codeEmail);
+
+    const registered = await browser('/auth/register', { body: credentials });
+    assert.equal(registered.status, 201);
+    const account = await registered.json();
+    const originalSession = responseCookie(registered, 'study_session');
+    assert.ok(originalSession);
+    const history = await browser('/sessions', { cookie: originalSession, body: { title: 'Existing study history' } });
+    assert.equal(history.status, 201);
+    const { id: sessionId } = await history.json();
+    const anotherLogin = await browser('/auth/login', { body: credentials });
+    assert.equal(anotherLogin.status, 200);
+    const otherSession = responseCookie(anotherLogin, 'study_session');
+    assert.ok(otherSession);
+    assert.notEqual(otherSession, originalSession);
+    assert.equal((await browser('/auth/chatgpt/start', { body: { link: true } })).ok, false);
+
+    const before = await usersCount();
+    const endingBinding = await authorize({ cookie: otherSession, link: true });
+    const ended = await browser('/auth/logout', { cookie: otherSession, body: {} });
+    assert.equal(ended.status, 204);
+    const endedFlow = endingBinding + '; ' + otherSession;
+    assert.deepEqual(await (await browser('/auth/chatgpt/status', { cookie: endedFlow })).json(), { pending: false, ready: false });
+    const endedFinish = await browser('/auth/chatgpt/finish', { cookie: endedFlow, body: {} });
+    assert.equal(endedFinish.ok, false);
+
+    const activeLogin = await browser('/auth/login', { body: credentials });
+    assert.equal(activeLogin.status, 200);
+    const activeSession = responseCookie(activeLogin, 'study_session');
+    assert.ok(activeSession);
+    const binding = await authorize({ cookie: originalSession, link: true });
+    const originalFlow = binding + '; ' + originalSession;
+    const otherFlow = binding + '; ' + activeSession;
+    const beforeLink = await (await browser('/workspace', { cookie: originalSession })).json();
+    assert.notEqual(beforeLink.user.chatgptLinked, true);
+    assert.deepEqual(await (await browser('/auth/chatgpt/status', { cookie: otherFlow })).json(), { pending: false, ready: false });
+    assert.equal((await browser('/auth/chatgpt/finish', { cookie: otherFlow, body: {} })).status, 409);
+    assert.equal((await browser('/auth/chatgpt/finish', { cookie: binding, body: {} })).status, 409);
+
+    const linked = await browser('/auth/chatgpt/finish', { cookie: originalFlow, body: {} });
+    assert.equal(linked.status, 204, await linked.clone().text());
+    const registration = responseCookie(linked, 'study_chatgpt_registration');
+    assert.ok(registration);
+    const linkedSession = responseCookie(linked, 'study_session') ?? originalSession;
+    const workspace = await (await browser('/workspace', { cookie: linkedSession })).json();
+    assert.equal(workspace.user.id, account.id);
+    assert.equal(workspace.user.email, credentials.email);
+    assert.equal(workspace.user.chatgptLinked, true);
+    assert.equal(workspace.providers.find((provider: { id: string }) => provider.id === 'chatgpt')?.enabled, true);
+    assert.ok(workspace.sessions.some((session: { id: string }) => session.id === sessionId));
+    assert.equal(await usersCount(), before);
+
+    const signedOut = await browser('/auth/logout', { cookie: linkedSession, body: {} });
+    assert.equal(signedOut.status, 204);
+    const { cookie: signedIn } = await complete(await authorize({ cookie: registration, expectedClientId: codeClientId }));
+    const returning = await (await browser('/workspace', { cookie: signedIn })).json();
+    assert.equal(returning.user.id, account.id);
+    assert.equal(returning.user.chatgptLinked, true);
+    assert.equal(returning.settings.provider.id, 'chatgpt');
+    assert.ok(returning.sessions.some((session: { id: string }) => session.id === sessionId));
+    assert.equal(await usersCount(), before);
+
+    const anotherAccount = await browser('/auth/register', { body: { ...credentials, email: 'another-workspace@example.test' } });
+    assert.equal(anotherAccount.status, 201);
+    const anotherWorkspace = await anotherAccount.json();
+    const anotherSession = responseCookie(anotherAccount, 'study_session');
+    assert.ok(anotherSession);
+    const beforeConflict = await usersCount();
+    codeClientId = 'oaiapp_conflicting_workspace';
+    const conflict = await authorize({ cookie: anotherSession, link: true });
+    const conflictingFlow = conflict + '; ' + anotherSession;
+    const rejected = await browser('/auth/chatgpt/finish', { cookie: conflictingFlow, body: {} });
+    assert.equal(rejected.status, 409, await rejected.clone().text());
+    assert.notEqual((await rejected.json()).code, 'chatgpt_empty_workspace');
+    assert.equal((await browser('/auth/chatgpt/finish', { cookie: conflictingFlow, body: { transfer: true } })).status, 409);
+    const unrelated = await (await browser('/workspace', { cookie: anotherSession })).json();
+    assert.equal(unrelated.user.id, anotherWorkspace.id);
+    assert.notEqual(unrelated.user.chatgptLinked, true);
+    const retained = await (await browser('/workspace', { cookie: signedIn })).json();
+    assert.equal(retained.user.id, account.id);
+    assert.equal(retained.user.chatgptLinked, true);
+    assert.ok(retained.sessions.some((session: { id: string }) => session.id === sessionId));
+    assert.equal(await usersCount(), beforeConflict);
+  });
+
+  await t.test('requires explicit confirmation before transferring an empty ChatGPT-only workspace', async () => {
+    codeSubject = 'transfer-empty-workspace-subject';
+    codeEmail = 'transfer-chatgpt@example.test';
+    codeClientId = 'oaiapp_empty_workspace';
+    const { cookie: duplicateCookie } = await complete(await authorize());
+    const duplicate = await (await browser('/workspace', { cookie: duplicateCookie })).json();
+    assert.equal(duplicate.user.email, null);
+    assert.equal(duplicate.user.chatgptLinked, true);
+
+    const credentials = { email: 'transfer-target@example.test', password: 'test-fixture-password' };
+    const registered = await browser('/auth/register', { body: credentials });
+    assert.equal(registered.status, 201);
+    const target = await registered.json();
+    const targetSession = responseCookie(registered, 'study_session');
+    assert.ok(targetSession);
+    const history = await browser('/sessions', { cookie: targetSession, body: { title: 'Existing history before transfer' } });
+    assert.equal(history.status, 201);
+    const { id: historyId } = await history.json();
+    assert.notEqual(duplicate.user.id, target.id);
+
+    codeClientId = 'oaiapp_empty_workspace_transfer';
+    const before = await usersCount();
+    const binding = await authorize({ cookie: targetSession, link: true });
+    const flow = binding + '; ' + targetSession;
+    const needsConfirmation = await browser('/auth/chatgpt/finish', { cookie: flow, body: {} });
+    assert.equal(needsConfirmation.status, 409);
+    assert.equal((await needsConfirmation.json()).code, 'chatgpt_empty_workspace');
+    assert.equal(await usersCount(), before);
+    assert.equal((await browser('/workspace', { cookie: duplicateCookie })).status, 200);
+    const beforeTransfer = await (await browser('/workspace', { cookie: targetSession })).json();
+    assert.notEqual(beforeTransfer.user.chatgptLinked, true);
+    assert.equal((await browser('/auth/chatgpt/finish', { cookie: binding, body: { transfer: true } })).status, 409);
+
+    const moved = await browser('/auth/chatgpt/finish', { cookie: flow, body: { transfer: true } });
+    assert.equal(moved.status, 204, await moved.clone().text());
+    const registration = responseCookie(moved, 'study_chatgpt_registration');
+    assert.ok(registration);
+    const movedSession = responseCookie(moved, 'study_session') ?? targetSession;
+    const linked = await (await browser('/workspace', { cookie: movedSession })).json();
+    assert.equal(linked.user.id, target.id);
+    assert.equal(linked.user.chatgptLinked, true);
+    assert.equal(linked.providers.find((provider: { id: string }) => provider.id === 'chatgpt')?.enabled, true);
+    assert.ok(linked.sessions.some((session: { id: string }) => session.id === historyId));
+    assert.equal(await usersCount(), before - 1);
+    assert.equal((await browser('/workspace', { cookie: duplicateCookie })).status, 401);
+
+    assert.equal((await browser('/auth/logout', { cookie: movedSession, body: {} })).status, 204);
+    const { cookie: signedIn } = await complete(await authorize({ cookie: registration, expectedClientId: codeClientId }));
+    const returning = await (await browser('/workspace', { cookie: signedIn })).json();
+    assert.equal(returning.user.id, target.id);
+    assert.equal(returning.settings.provider.id, 'chatgpt');
+    assert.ok(returning.sessions.some((session: { id: string }) => session.id === historyId));
+  });
+
+  await t.test('retains a ChatGPT-only workspace once it contains study data, even when transfer is requested', async () => {
+    codeSubject = 'retain-populated-workspace-subject';
+    codeEmail = 'retain-chatgpt@example.test';
+    codeClientId = 'oaiapp_populated_workspace';
+    const { cookie: populatedCookie } = await complete(await authorize());
+    const populated = await (await browser('/workspace', { cookie: populatedCookie })).json();
+    const { rows: [{ id: noteId }] } = await pool.query<{ id: string }>(
+      "INSERT INTO notes(user_id,title) VALUES($1,'Keep this note') RETURNING id", [populated.user.id]);
+
+    const registered = await browser('/auth/register', { body: { email: 'retain-target@example.test', password: 'test-fixture-password' } });
+    assert.equal(registered.status, 201);
+    const targetCookie = responseCookie(registered, 'study_session');
+    assert.ok(targetCookie);
+    const before = await usersCount();
+    codeClientId = 'oaiapp_populated_workspace_transfer';
+    const binding = await authorize({ cookie: targetCookie, link: true });
+    const flow = binding + '; ' + targetCookie;
+    const rejected = await browser('/auth/chatgpt/finish', { cookie: flow, body: {} });
+    assert.equal(rejected.status, 409);
+    assert.notEqual((await rejected.json()).code, 'chatgpt_empty_workspace');
+    assert.equal((await browser('/auth/chatgpt/finish', { cookie: flow, body: { transfer: true } })).status, 409);
+
+    const stillPopulated = await (await browser('/workspace', { cookie: populatedCookie })).json();
+    assert.equal(stillPopulated.user.id, populated.user.id);
+    assert.ok(stillPopulated.notes.some((note: { id: string }) => note.id === noteId));
+    const target = await (await browser('/workspace', { cookie: targetCookie })).json();
+    assert.notEqual(target.user.chatgptLinked, true);
+    assert.equal(await usersCount(), before);
+  });
+
   process.env.WEB_HOST = '0.0.0.0';
   assert.equal((await (await request('/siwc')).json()).available, false);
+  assert.deepEqual(await (await request('/api/auth/chatgpt')).json(), { available: false });
   assert.throws(() => resolveProvider(selection, owner.id), /local Study AI/);
 });
