@@ -22,7 +22,7 @@ export function useMobileNavigation(open: boolean, setOpen: (open: boolean) => v
 
   useEffect(() => {
     if (!drawerOpen) return;
-    closeRef.current?.focus();
+    const focusFrame = window.requestAnimationFrame(() => closeRef.current?.focus({ preventScroll: true }));
     function handleKey(event: KeyboardEvent) {
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
@@ -46,8 +46,9 @@ export function useMobileNavigation(open: boolean, setOpen: (open: boolean) => v
     }
     window.addEventListener('keydown', handleKey);
     return () => {
+      window.cancelAnimationFrame(focusFrame);
       window.removeEventListener('keydown', handleKey);
-      if (window.matchMedia(mobileQuery).matches) openerRef.current?.focus();
+      if (window.matchMedia(mobileQuery).matches) openerRef.current?.focus({ preventScroll: true });
     };
   }, [drawerOpen, setOpen]);
 

@@ -30,6 +30,7 @@ interface Props {
     onChange: (effort?: ReasoningEffort) => void
   }
   ready: boolean
+  unavailableChatGPTModel: boolean
   loading: boolean
   busy: boolean
   stopping: boolean
@@ -57,7 +58,7 @@ export function Composer(props: Props) {
   const locked = props.loading || props.busy
   const chatgptPlan = props.ready && props.provider?.id === 'chatgpt'
   const cloudProvider = props.ready && !chatgptPlan && props.provider?.funding !== 'local' ? props.provider : undefined
-  const canSend = Boolean(props.value.trim() || props.files.length || props.linkedMaterials.length)
+  const canSend = !props.unavailableChatGPTModel && Boolean(props.value.trim() || props.files.length || props.linkedMaterials.length)
   const showApprovalPrompt = cloudProvider && canSend && !props.consent && approvalPromptFor === cloudProvider.id
   const modelName = props.provider?.modelNames?.[props.model ?? ''] || props.model || props.provider?.name
 
@@ -132,13 +133,16 @@ export function Composer(props: Props) {
               </select>
               <ChevronDown className="effort-chevron" size={13} aria-hidden="true" />
             </span>}
-            <button type="button" className="tool-button provider-button" disabled={locked} onClick={props.onProvider} title="Choose AI provider and model"><Cpu size={16} /><span>{props.ready ? modelName : 'Choose model'}</span><ChevronDown size={13} /></button>
+            <button type="button" className="tool-button provider-button" disabled={locked} onClick={props.onProvider} title="Choose AI provider and model"><Cpu size={16} /><span>{props.unavailableChatGPTModel ? 'Choose ChatGPT model' : props.ready ? modelName : 'Choose model'}</span><ChevronDown size={13} /></button>
             <button className="send-button" title="Send message" aria-label="Send message" type="submit" disabled={locked || !canSend}><ArrowUp size={20} /></button>
           </div>
         </div>
         {props.quizOptions && <QuizSetup options={props.quizOptions} onChange={props.onQuizOptions} busy={locked} />}
       </form>
       {fileIssue && <p className="microcopy" role="status">{fileIssue}</p>}
+      {props.unavailableChatGPTModel && <p className="microcopy" role="status">{props.provider?.models.length
+        ? 'The selected ChatGPT model is unavailable.'
+        : 'No ChatGPT models are available. Check your connection in AI providers.'}</p>}
       {chatgptPlan && <p className="microcopy plan-usage">
         {props.provider?.chatgptApproval?.granted ? 'Using ChatGPT plan' : props.onReviewPlanApproval
           ? <button type="button" className="text-button" onClick={props.onReviewPlanApproval}>Review ChatGPT approval</button>

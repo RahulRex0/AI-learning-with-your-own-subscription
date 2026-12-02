@@ -13,9 +13,9 @@ export function useMobileWorkspace(
   const wasOverlayOpen = useRef(false);
 
   useEffect(() => {
-    if (overlayOpen && !blocked) paneRef.current?.focus();
+    if (overlayOpen && !blocked) paneRef.current?.focus({ preventScroll: true });
     if (!overlayOpen && wasOverlayOpen.current && mobile && !blocked) {
-      workspaceTriggerRef.current?.focus();
+      workspaceTriggerRef.current?.focus({ preventScroll: true });
     }
     wasOverlayOpen.current = overlayOpen;
   }, [blocked, mobile, overlayOpen]);

@@ -155,6 +155,14 @@ test('mobile composer waits for the workspace, restores a draft, and can send it
   }
   await expect(editor(page)).toBeEnabled();
   await expect(button(page, 'Attach')).toBeEnabled();
+  const navigation = button(page, 'Open navigation');
+  await navigation.click();
+  await button(page, 'Settings').click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  await expect(settings).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(settings).toBeHidden();
+  await expect(navigation).toBeFocused();
   await editor(page).fill('An unsent study draft');
   await page.reload();
   await expect(editor(page)).toHaveValue('An unsent study draft');
@@ -191,13 +199,92 @@ test('a project keeps its session and attachment, the library previews it, and a
   expect(detail.materials).toHaveLength(1);
   expect(detail.materials[0]).toMatchObject({ name: filename, sessionId: id, projectId: detail.session.projectId });
 
-  await button(page, 'Study library').click();
-  await page.getByRole('button', { name: /project-notes\.txt/u }).click();
-  await expect(page.getByRole('region', { name: 'Study material' }).getByText(excerpt)).toBeVisible();
   await openStudy(page, '/?session=' + id);
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByText(fixtureReply, { exact: true })).toBeVisible();
   expect((await sessionDetail(page)).session.projectId).toBe(detail.session.projectId);
+
+  await button(page, 'Manage session').click();
+  const manageSession = page.getByRole('dialog', { name: 'Manage session' });
+  await manageSession.getByRole('checkbox', { name: 'Archive this session' }).check();
+  await button(manageSession, 'Save changes').click();
+  await expect(manageSession).toBeHidden();
+  await button(page, 'Study library').click();
+  await page.getByRole('button', { name: /project-notes\.txt/u }).click();
+  await expect(page.getByRole('region', { name: 'Study material' }).getByText(excerpt)).toBeVisible();
+  await button(page, 'Start a new session').click();
+  await expect(editor(page)).toHaveValue(`Help me study ${filename}.`);
+  expect(currentSession(page)).toBeNull();
+  await expect(page.getByRole('checkbox', { name: 'Materials only' })).toBeChecked();
+  await expect(button(page, 'Remove ' + filename)).toBeVisible();
+  const reply = page.waitForResponse(response => response.request().method() === 'POST' && isTurn.test(response.url()));
+  await button(page, 'Send message').click();
+  const response = await reply;
+  expect(response.status()).toBe(200);
+  expect(response.request().postDataJSON()).toMatchObject({ sourceMode: 'materials', materialIds: [detail.materials[0].id] });
+  await expect(editor(page)).toHaveValue('');
+  const resumed = await sessionDetail(page);
+  expect(resumed.session.id).not.toBe(id);
+  expect(resumed.session).toMatchObject({ archived: false, projectId: detail.session.projectId });
+  expect(resumed.messages[0].content).toBe(`Help me study ${filename}.`);
+  const original = await page.request.get('/api/sessions/' + id);
+  expect((await original.json()).session.archived).toBe(true);
+
+  await openStudy(page, '/?session=' + id);
+  const sessionSettings = button(page, 'Session settings');
+  await expect(sessionSettings).toBeVisible();
+  await sessionSettings.focus();
+  await page.keyboard.press('Enter');
+  await manageSession.getByRole('checkbox', { name: 'Archive this session' }).uncheck();
+  await button(manageSession, 'Save changes').click();
+  await expect(manageSession).toBeHidden();
+  await expect(button(page, 'Manage session')).toBeFocused();
+  await expect(editor(page)).toBeVisible();
+});
+
+test('studying from a note saves edited fields before opening the new draft', async ({ page }) => {
+  const userId = randomUUID();
+  let note = { id: randomUUID(), title: 'Original study note', content: 'Original note text.', updatedAt: new Date().toISOString() };
+  const latest = { title: 'Updated study note', content: 'Updated note text.' };
+  const releaseSave = Promise.withResolvers();
+  let editedFields;
+  await page.route(isWorkspace, route => route.fulfill({ json: {
+    user: { id: userId, name: 'Study learner', email: null, isGuest: true },
+    settings: { appearance: 'system', defaultMode: 'adaptive', memoryEnabled: true },
+    projects: [], sessions: [], artifacts: [], materials: [], knowledge: [], reviews: [], notes: [note], providers: [],
+    searchAvailable: false,
+  } }));
+  await page.route('**/api/notes/' + note.id, async route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    editedFields = route.request().postDataJSON();
+    await releaseSave.promise;
+    note = { ...note, ...editedFields };
+    await route.fulfill({ json: note });
+  });
+  await openStudy(page);
+  await button(page, 'Study library').click();
+  await page.getByRole('button', { name: /Original study note/u }).click();
+  const edit = page.getByRole('dialog', { name: 'Edit study note' });
+  await edit.getByRole('textbox', { name: 'Title', exact: true }).fill(latest.title);
+  await edit.getByRole('textbox', { name: 'Note', exact: true }).fill(latest.content);
+  let saved;
+  try {
+    await button(edit, 'Flashcards').click();
+    await expect.poll(() => editedFields).toEqual(latest);
+    await expect(edit).toBeVisible();
+    await expect(edit.getByRole('textbox', { name: 'Title', exact: true })).toHaveAttribute('readonly', '');
+    await expect(edit.getByRole('textbox', { name: 'Note', exact: true })).toHaveAttribute('readonly', '');
+    await expect(editor(page)).toHaveCount(0);
+    saved = page.waitForResponse(response => response.request().method() === 'PATCH' && response.url().endsWith('/api/notes/' + note.id));
+  } finally {
+    releaseSave.resolve();
+  }
+  const result = await saved;
+  expect(result.ok()).toBe(true);
+  expect(await result.json()).toMatchObject({ id: note.id, ...latest });
+  await expect(edit).toBeHidden();
+  await expect(button(page, 'Flashcards')).toHaveAttribute('aria-pressed', 'true');
+  await expect(editor(page)).toHaveValue(`Create flashcards from this note.\n\n# ${latest.title}\n${latest.content}`);
 });
 
 test('tutor Markdown activates only exact server-provided citations', async ({ page }) => {
@@ -266,6 +353,20 @@ test('accepting the tutor’s flashcard offer saves an interactive deck in the s
   await page.getByRole('button', { name: /Python list flashcards/u }).click();
   await expect(deck.getByRole('button', { name: /Show question|Reveal answer/u })).toBeVisible();
   expect((await sessionDetail(page)).artifacts.some(artifact => artifact.id === saved.id)).toBe(true);
+
+  const flipSaved = page.waitForResponse(response => response.request().method() === 'PATCH' && response.url().endsWith('/api/artifacts/' + saved.id));
+  await deck.getByRole('button', { name: /Reveal answer/u }).click();
+  expect((await flipSaved).ok()).toBe(true);
+  const dueCard = saved.component.cards[2];
+  await page.getByRole('button', { name: /^Revision queue/u }).click();
+  await page.getByRole('button').filter({ hasText: dueCard.front }).click();
+  await expect(deck.getByText('Question', { exact: true })).toBeVisible();
+  await expect(deck.getByText(dueCard.front, { exact: true })).toBeVisible();
+  await expect(deck.getByText(dueCard.back, { exact: true })).toHaveCount(0);
+  await expect(button(deck, 'Good')).toHaveCount(0);
+  await page.keyboard.press('Control+k');
+  await expect(page.getByRole('heading', { name: 'Session history', exact: true })).toBeVisible();
+  await expect(deck).toHaveCount(0);
 });
 
 test('Next question keeps a fixed-length quiz in its original session and reopens the saved question', async ({ page }) => {
@@ -424,7 +525,7 @@ test('recovery reads the committed turn when the browser loses the final stream 
   expect(requests).toHaveLength(1);
 });
 
-test('ChatGPT plan consent is one-time and each request uses the selected reasoning effort', async ({ page }) => {
+test('ChatGPT plan recovers a stale model selection and uses the chosen reasoning effort with one approval', async ({ page }) => {
   const model = 'gpt-6.2-sol';
   const connectionId = randomUUID();
   const effortOptions = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -436,21 +537,27 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   const approvals = [];
   let granted = false;
   let createdSession;
+  let workspace;
   const firstSummary = 'Compare the examples.';
   const finalSummary = 'Compare the examples and identify a shared pattern.';
 
   // Fake account approval and cloud inference here. Test the real OAuth adapter separately in siwc.test.ts.
   await page.route(isWorkspace, async route => {
-    const response = await route.fetch();
-    const workspace = await response.json();
+    workspace ??= await (await route.fetch()).json();
     workspace.user = { ...workspace.user, email: null, isGuest: false, chatgptLinked: true };
     workspace.providers = [{
       id: 'chatgpt', name: 'ChatGPT plan', enabled: true, requiresKey: false, acceptsUserKey: false, funding: 'chatgpt-plan',
       defaultModel: model, models: [model], modelNames: { [model]: 'GPT-6.2-Sol' }, capabilities, modelCapabilities: { [model]: capabilities },
       chatgptApproval: { connectionId, granted },
     }];
-    workspace.settings.provider = { id: 'chatgpt', model };
-    await route.fulfill({ response, json: workspace });
+    workspace.settings.provider ??= { id: 'chatgpt', model: 'retired-study-model' };
+    await route.fulfill({ json: workspace });
+  });
+  await page.route('**/api/settings', async route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    const response = await route.fetch();
+    if (response.ok()) workspace.settings = await response.json();
+    await route.fulfill({ response });
   });
   await page.route('**/api/siwc/approval', async route => {
     approvals.push(route.request().postDataJSON());
@@ -484,8 +591,21 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   });
 
   await openStudy(page);
-  await button(page, 'Settings').click();
+  const firstPrompt = 'Practice with the ChatGPT fixture.';
+  await editor(page).fill(firstPrompt);
+  await expect(page.getByText('The selected ChatGPT model is unavailable.', { exact: true })).toBeVisible();
+  await expect(button(page, 'Send message')).toBeDisabled();
+  await editor(page).press('Enter');
+  await expect(editor(page)).toHaveValue(firstPrompt);
+  expect(requests).toHaveLength(0);
+  await button(page, 'Choose ChatGPT model').click();
   const settings = page.getByRole('dialog', { name: 'Settings' });
+  const modelSelection = settings.getByRole('combobox', { name: 'Model', exact: true });
+  await expect(modelSelection).toHaveValue('');
+  await expect(button(settings, 'Save model preference')).toBeDisabled();
+  await modelSelection.selectOption(model);
+  await button(settings, 'Save model preference').click();
+  await expect(settings.getByText('Model preference saved.', { exact: true })).toBeVisible();
   await button(settings, 'Account & data').click();
   await expect(settings.getByText('ChatGPT sign-in linked', { exact: true })).toBeVisible();
   await expect(button(settings, 'Link ChatGPT sign-in')).toHaveCount(0);
@@ -494,7 +614,8 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   await expect(effort).toHaveValue('');
   expect(await effort.locator('option').evaluateAll(options => options.map(option => option.value))).toEqual(['', ...effortOptions]);
   await effort.selectOption('xhigh');
-  await submit(page, 'Practice with the ChatGPT fixture.');
+  await expect(editor(page)).toHaveValue(firstPrompt);
+  await button(page, 'Send message').click();
   const approval = page.getByRole('dialog', { name: 'Allow ChatGPT study requests' });
   await expect(approval).toBeVisible();
   expect(requests).toHaveLength(0);

@@ -1,10 +1,10 @@
 'use client'
 
 import {
-  ArrowUpRight, BookOpen, ChevronDown, ChevronRight, Clock3, Download, Ellipsis, FileText, Folder, History,
+  ArrowDown, ArrowUpRight, BookOpen, ChevronDown, ChevronRight, Clock3, Download, Ellipsis, FileText, Folder, History,
   Keyboard, Layers, LibraryBig, Menu, MessageCircle, NotebookPen, PanelLeft, PanelRight, Pencil, Plus, RotateCcw, Settings2, Target, X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
@@ -33,6 +33,7 @@ import { clearDraft, fingerprintRequest, forgetTurn, newRequestId, pendingTurns,
 type View = 'study' | 'library' | 'reviews' | 'history' | 'project'
 type Modal = 'settings' | 'project' | 'manage-project' | 'session' | 'note' | 'knowledge' | 'activity' | 'branch' | 'plan-approval' | null
 type BranchOperation = 'edit' | 'retry'
+type NoteStudyMode = 'personal' | 'flashcards' | 'quiz'
 type SessionActivity =
   | { type: 'quiz-next'; artifactId: string }
   | { type: 'quiz-answer'; artifactId: string; answer: string }
@@ -143,28 +144,41 @@ export function App() {
   const [deleteConfirmation, setDeleteConfirmation] = useState(false)
   const [loading, setLoading] = useState(true)
   const [guestAvailable, setGuestAvailable] = useState<boolean>()
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false)
   const loadingSession = useRef(0)
   const sending = useRef<AbortController | null>(null)
   const sendingTurn = useRef<{ sessionId: string; requestId: string; stopping?: Promise<boolean> }>(null)
   const sessionCreation = useRef<string>(undefined)
   const uploadIds = useRef(new WeakMap<File, { sessionId?: string; id: string }>())
   const volatileTurns = useRef(new Map<string, string>())
-  const atEnd = useRef<HTMLDivElement>(null)
+  const threadScrollRef = useRef<HTMLDivElement>(null)
+  const followThread = useRef(true)
+  const primaryWorkspaceRef = useRef<HTMLDivElement>(null)
+  const composerFocus = useRef<'stop' | 'editor'>(undefined)
+  const settingsReturnFocus = useRef<HTMLElement | null>(null)
+  const manageSessionRef = useRef<HTMLButtonElement>(null)
   const resizeStart = useRef<{ x: number; width: number }>(null)
 
   const savedArtifact = selectedArtifact && artifactQueue.displayed(selectedArtifact.id)
   let artifact: WorkspaceArtifact | undefined = savedArtifact ? toArtifact(savedArtifact) : selectedArtifact
-  if (artifact && selectedArtifact?.cardIndex !== undefined &&
-    artifactRevision(artifact.state) === artifactRevision(selectedArtifact.state)) {
-    artifact = { ...artifact, state: { ...artifact.state, index: selectedArtifact.cardIndex } }
+  if (artifact && selectedArtifact?.cardIndex !== undefined) {
+    const canOpenSelectedCard = artifactRevision(artifact.state) === artifactRevision(selectedArtifact.state)
+    artifact = { ...artifact, state: { ...artifact.state, revealed: false, ...(canOpenSelectedCard && { index: selectedArtifact.cardIndex }) } }
   }
   const artifactIssue = artifact && artifactQueue.issue(artifact.id)
   const scopedProjectId = view === 'project' ? viewProjectId
     : view === 'study' ? (session ? session.session.projectId ?? undefined : projectId) : undefined
   const project = data?.projects.find(item => item.id === scopedProjectId)
+  const sourceMaterial = artifact?.data.type === 'material'
+    ? data?.materials.find(item => item.id === artifact.id) ?? session?.materials.find(item => item.id === artifact.id)
+    : undefined
+  const sourceSession = data?.sessions.find(item => item.id === sourceMaterial?.sessionId)
+  const archivedStudy = view === 'study' && Boolean(session?.session.archived)
+  const sourceNeedsNewSession = archivedStudy || (view !== 'study' && Boolean(sourceSession?.archived))
   const provider = data?.providers.find(item => item.id === selection?.id)
   const concept = data?.knowledge.find(item => item.id === selectedConcept?.id) ?? selectedConcept
-  const providerReady = Boolean(provider && (provider.acceptsUserKey && selection?.credentialSource !== 'instance'
+  const unavailableChatGPTModel = selection?.id === 'chatgpt' && !provider?.models.includes(selection.model)
+  const providerReady = Boolean(provider && !unavailableChatGPTModel && (provider.acceptsUserKey && selection?.credentialSource !== 'instance'
     ? selection?.apiKey : provider.enabled))
   const planModelCapabilities = providerReady && provider?.id === 'chatgpt' && selection
     ? provider.modelCapabilities?.[selection.model] ?? (selection.model === provider.defaultModel ? provider.capabilities : undefined)
@@ -241,17 +255,56 @@ export function App() {
     if (data) document.documentElement.dataset.theme = data.settings.appearance
   }, [data])
 
-  useEffect(() => {
-    atEnd.current?.scrollIntoView({ behavior: 'instant', block: 'end' })
-  }, [pending, delta, hasReasoning, session?.messages.length])
+  function followLatest() {
+    followThread.current = true
+    setShowJumpToLatest(false)
+    const thread = threadScrollRef.current
+    if (thread) thread.scrollTop = thread.scrollHeight
+  }
 
-  useEffect(() => {
-    function shortcuts(event: KeyboardEvent) {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        if (!sending.current) { loadingSession.current++; setView('history'); setMobileMenu(false); setIssue('') }
+  const attachThread = useCallback((thread: HTMLDivElement | null) => {
+    if (!thread) return
+    threadScrollRef.current = thread
+    const keepAtEnd = () => {
+      if (followThread.current) thread.scrollTop = thread.scrollHeight
+      else if (thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 1) {
+        followThread.current = true
+        setShowJumpToLatest(false)
       }
     }
+    keepAtEnd()
+    const observer = new ResizeObserver(keepAtEnd)
+    observer.observe(thread)
+    if (thread.firstElementChild) observer.observe(thread.firstElementChild)
+    return () => {
+      observer.disconnect()
+      threadScrollRef.current = null
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const target = composerFocus.current
+    if (!target || (target === 'stop') !== busy) return
+    composerFocus.current = undefined
+    const workspace = primaryWorkspaceRef.current
+    if (!workspace || workspace.inert || document.activeElement !== document.body) return
+    const control = target === 'stop'
+      ? workspace.querySelector<HTMLElement>('.composer-stop')
+      : mobile || !followThread.current
+        ? threadScrollRef.current ?? workspace.querySelector<HTMLElement>('.mode-nav button.selected')
+        : workspace.querySelector<HTMLElement>('.composer textarea')
+    control?.focus({ preventScroll: true })
+  }, [busy, mobile])
+
+  const openHistoryShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (!data || modal || sending.current || event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault()
+      openView('history')
+    }
+  })
+  useEffect(() => {
+    function shortcuts(event: KeyboardEvent) { openHistoryShortcut(event) }
     window.addEventListener('keydown', shortcuts)
     return () => window.removeEventListener('keydown', shortcuts)
   }, [])
@@ -353,6 +406,7 @@ export function App() {
 
   function newSession(scopedProject?: string, nextMode = data?.settings.defaultMode ?? 'adaptive', discardSavedDraft = true) {
     if (sending.current) return
+    followLatest()
     loadingSession.current++
     setSession(undefined)
     setView('study')
@@ -377,6 +431,7 @@ export function App() {
     try {
       const response = await api<SessionDetail>(`/sessions/${id}`)
       if (request !== loadingSession.current || sending.current) return false
+      followLatest()
       const detail = rememberArtifacts(response)
       setSession(detail)
       setMode(detail.session.mode)
@@ -392,7 +447,7 @@ export function App() {
       else resetComposer()
       putSessionInUrl(id)
       if (data) void recoverSessionTurns(data.user.id, id, () => request === loadingSession.current && !sending.current)
-      return true
+      return detail
     } catch (error) {
       if (request === loadingSession.current) setIssue((error as Error).message)
       return false
@@ -401,12 +456,14 @@ export function App() {
 
   function openView(next: View, id?: string) {
     if (sending.current) return
+    followLatest()
     loadingSession.current++
     setView(next)
     if (next === 'project') setViewProjectId(id)
     setMobileMenu(false)
     setIssue('')
     setPane(false)
+    setExpanded(false)
     setArtifact(undefined)
   }
 
@@ -452,6 +509,7 @@ export function App() {
   function stopResponse() {
     const controller = sending.current
     if (!controller || controller.signal.aborted) return
+    if (document.activeElement?.matches('.composer-stop:focus-visible')) composerFocus.current = 'editor'
     setReplyPhase('stopping')
     const active = sendingTurn.current
     if (active && !active.stopping) {
@@ -463,6 +521,10 @@ export function App() {
 
   async function send(customContent?: string, activity?: { detail: SessionDetail; action: SessionActivity; consent: boolean }) {
     if (sending.current || !data || loading) return
+    if (activity?.detail.session.archived ?? session?.session.archived) {
+      setIssue('Restore this session to continue studying.')
+      return
+    }
     const entered = typeof customContent === 'string' ? customContent : value
     const content = entered.trim() ? entered : files.length || linked.length ? 'Help me study from the attached materials.' : ''
     if (!content) return
@@ -484,6 +546,8 @@ export function App() {
     const requestProvider = provider.id === 'chatgpt' ? { ...selection, reasoningEffort: planEffort } : selection
     const accountId = data.user.id
 
+    followLatest()
+    if (document.activeElement?.matches('.composer :focus-visible')) composerFocus.current = 'stop'
     const controller = new AbortController()
     sending.current = controller
     loadingSession.current++
@@ -643,6 +707,7 @@ export function App() {
     } finally {
       sendingTurn.current = null
       sending.current = null
+      if (document.activeElement?.matches('.composer-stop:focus-visible')) composerFocus.current = 'editor'
       setReplyPhase(undefined)
       setPending(undefined)
       setDelta('')
@@ -778,7 +843,7 @@ export function App() {
       const chosenMode: Mode = action.type === 'study' || action.type === 'discuss' ? 'personal' : action.type
       const prompt = action.type === 'discuss' ? action.topic : `Help me study this topic: ${action.topic}`
       const saved = data?.artifacts.find(item => item.id === artifact.id)
-      if (action.type === 'discuss' && view === 'study') {
+      if (action.type === 'discuss' && view === 'study' && !archivedStudy) {
         setValue(prompt)
         return
       }
@@ -839,7 +904,11 @@ export function App() {
     setModal(next)
     setMobileMenu(false)
   }
-  function showSettings(next: PreferencesTab) { setTab(next); showModal('settings') }
+  function showSettings(next: PreferencesTab) {
+    settingsReturnFocus.current = drawerOpen ? openerRef.current : null
+    setTab(next)
+    showModal('settings')
+  }
   function updateSettings(settings: Settings) { setData(previous => previous ? { ...previous, settings } : previous) }
   function showNote(next?: Note | NoteDraft) {
     setNote(next && 'id' in next ? next : undefined)
@@ -847,7 +916,7 @@ export function App() {
     showModal('note')
   }
 
-  function studyFromNote(saved: Note, studyMode: 'personal' | 'flashcards' | 'quiz') {
+  function studyFromNote(saved: Note, studyMode: NoteStudyMode) {
     const request = studyMode === 'flashcards' ? 'Create flashcards from this note.'
       : studyMode === 'quiz' ? 'Give me a multiple-choice quiz question from this note.'
       : 'Teach me the main ideas in this note, using its details as the source.'
@@ -855,6 +924,28 @@ export function App() {
     setDraftParentId(saved.sessionId ?? undefined)
     setValue(`${request}\n\n# ${saved.title}\n${saved.content.slice(0, 10_000)}`)
     setModal(null)
+  }
+
+  function submitNote(form: HTMLFormElement | null, studyMode?: NoteStudyMode) {
+    if (dialogBusy || !form?.reportValidity()) return
+    const fields = new FormData(form)
+    const title = String(fields.get('title') ?? '').trim()
+    const content = String(fields.get('content') ?? '')
+    if (studyMode && (sending.current || !content.trim())) {
+      setDialogIssue(sending.current ? 'Wait for the current reply before starting another session.' : 'Add some note text before studying.')
+      return
+    }
+    void dialogTask(async () => {
+      const saved = studyMode && note && note.title === title && note.content === content
+        ? note : await api<Note>(note ? `/notes/${note.id}` : '/notes', note ? 'PATCH' : 'POST', {
+          title, content,
+          ...(!note && view === 'study' && session ? { sessionId: session.session.id } : {}),
+          ...(!note && scopedProjectId ? { projectId: scopedProjectId } : {}),
+        })
+      if (saved !== note) await refresh()
+      if (studyMode) studyFromNote(saved, studyMode)
+      else setModal(null)
+    })
   }
 
   function exportNote(button: HTMLButtonElement) {
@@ -912,14 +1003,17 @@ export function App() {
   }
 
   async function useMaterial() {
-    if (sending.current) return
-    const material = data?.materials.find(item => item.id === artifact?.id) ?? session?.materials.find(item => item.id === artifact?.id)
-    if (!material) return
-    const resumeExisting = material.sessionId && material.sessionId === session?.session.id
-    if (view !== 'study') {
+    if (sending.current || !sourceMaterial) return
+    const material = sourceMaterial
+    const resumeExisting = material.sessionId === session?.session.id
+    if (sourceNeedsNewSession) {
+      newSession(material.projectId ?? undefined)
+    } else if (view !== 'study') {
       if (resumeExisting) openView('study')
       else if (material.sessionId) {
-        if (!await openSession(material.sessionId)) return
+        const loaded = await openSession(material.sessionId)
+        if (!loaded) return
+        if (loaded.session.archived) newSession(material.projectId ?? undefined)
       } else newSession(material.projectId ?? undefined)
     }
     setLinked(previous => previous.some(item => item.id === material.id) ? previous : [...previous, material])
@@ -939,7 +1033,7 @@ export function App() {
   </main>
 
   const visibleTitle = view === 'study' ? session?.session.title ?? 'New session' : view === 'project' ? project?.title ?? 'Project' : { library: 'Study library', reviews: 'Revision queue', history: 'Session history' }[view]
-  const showThread = view === 'study' && Boolean(session?.messages.length || pending)
+  const showThread = view === 'study' && Boolean(session?.messages.length || pending || archivedStudy)
   const sidebarLinks = [
     { id: 'study' as const, label: 'Study workspace', icon: BookOpen },
     { id: 'library' as const, label: 'Study library', icon: LibraryBig },
@@ -947,7 +1041,11 @@ export function App() {
     { id: 'history' as const, label: 'Session history', icon: History },
   ]
 
-  const composer = <Composer
+  const composer = archivedStudy ? <div className="composer-block">
+    <div className="notice" role="status">Restore this session to continue studying.
+      <button type="button" className="button small" onClick={() => showModal('session')}>Session settings</button>
+    </div>
+  </div> : <Composer
     value={value} setValue={setValue} placeholder={showThread ? 'Continue with your tutor…' : current.placeholder}
     onDictate={text => setValue(previous => {
       const separator = previous && !/\s$/u.test(previous) ? ' ' : ''
@@ -957,6 +1055,7 @@ export function App() {
     onSend={() => void send()} onStop={stopResponse} onProvider={() => showSettings('provider')}
     onReviewPlanApproval={() => { checkPlanApproval() }}
     provider={provider} model={selection?.model} ready={providerReady} loading={loading} busy={busy} stopping={replyPhase === 'stopping'} search={search}
+    unavailableChatGPTModel={unavailableChatGPTModel}
     planEffort={planEfforts?.length ? {
       options: planEfforts, defaultEffort: planModelCapabilities?.defaultReasoningEffort, value: planEffort,
       onChange: reasoningEffort => setSelection(previous => previous && { ...previous, reasoningEffort }),
@@ -1024,7 +1123,7 @@ export function App() {
             {!sidebar && <button className="icon-button reopen-desktop" type="button" title="Expand sidebar" aria-label="Expand sidebar" onClick={() => setSidebar(true)}><PanelLeft size={18} /></button>}
             <span className="crumb-root">Workspace</span><ChevronRight size={14} className="crumb-chevron" />
             <span className="crumb-current">{visibleTitle}</span>
-            {view === 'study' && session && <button className="icon-button tiny" type="button" aria-label="Manage session" title="Manage session" onClick={() => showModal('session')} disabled={busy}><Ellipsis size={18} /></button>}
+            {view === 'study' && session && <button ref={manageSessionRef} className="icon-button tiny" type="button" aria-label="Manage session" title="Manage session" onClick={() => showModal('session')} disabled={busy}><Ellipsis size={18} /></button>}
             {view === 'project' && project && <button className="icon-button tiny" type="button" aria-label="Manage project" title="Manage project" onClick={() => showModal('manage-project')}><Ellipsis size={18} /></button>}
           </div>
           <div className="topbar-actions">
@@ -1037,15 +1136,21 @@ export function App() {
           </div>
         </header>
         <div className={`split-layout ${pane ? 'pane-open' : ''} ${expanded ? 'pane-expanded' : ''}`}>
-          <div className="primary-workspace" inert={overlayOpen}>
+          <div ref={primaryWorkspaceRef} className="primary-workspace" inert={overlayOpen}>
             {view === 'study' ? <>
               <nav className="mode-nav" aria-label="Learning modes">
-                {modeOrder.map(id => { const Icon = modeInfo[id].icon; return <button key={id} type="button" className={id === mode ? 'selected' : ''} aria-pressed={id === mode} disabled={loading || busy} onClick={() => void switchMode(id)}><Icon size={16} /><span>{modeInfo[id].label}</span></button> })}
+                {modeOrder.map(id => { const Icon = modeInfo[id].icon; return <button key={id} type="button" className={id === mode ? 'selected' : ''} aria-pressed={id === mode} disabled={loading || busy || archivedStudy} onClick={() => void switchMode(id)}><Icon size={16} /><span>{modeInfo[id].label}</span></button> })}
               </nav>
               {issue && <div className="page-notice"><p className="notice error" role="alert">{issue}{!data && !loading && <button className="button small" type="button" onClick={() => window.location.reload()}>Reload workspace</button>}</p></div>}
               {turnNotice && !issue && <div className="page-notice"><p className="notice" role="status">{turnNotice}</p></div>}
               {showThread ? <>
-                <div className="thread-scroll"><div className="thread">
+                <div ref={attachThread} className="thread-scroll" role="region" aria-label="Study conversation" tabIndex={0}
+                  onScroll={event => {
+                    const thread = event.currentTarget
+                    const atLatest = thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 48
+                    followThread.current = atLatest
+                    setShowJumpToLatest(!atLatest)
+                  }}><div className="thread">
                   {session?.messages.map(item => <ChatMessage
                     key={item.id} message={item} artifacts={session.artifacts.filter(component => component.messageId === item.id)}
                     reasoningSummary={recentReasoning?.messageId === item.id ? recentReasoning.text : undefined}
@@ -1061,9 +1166,14 @@ export function App() {
                     {hasReasoning && <ReasoningSummary text={reasoningSummary} open />}
                     {delta && <div className="message-copy"><Markdown content={delta} /></div>}
                   </div>}
-                  <div ref={atEnd} />
                 </div></div>
-                <div className="thread-composer">{composer}</div>
+                <div className="thread-composer">
+                  {showJumpToLatest && <button className="button thread-jump" type="button" onClick={event => {
+                    if (event.detail === 0) threadScrollRef.current?.focus({ preventScroll: true })
+                    followLatest()
+                  }}><ArrowDown size={15} aria-hidden="true" /> Jump to latest</button>}
+                  {composer}
+                </div>
               </> : <div className="welcome-scroll"><div className="welcome">
                 <section className="open-page" aria-labelledby="welcome-heading">
                   <h1 id="welcome-heading" className="open-page-title">{current.heading}</h1>
@@ -1094,7 +1204,8 @@ export function App() {
                 saveIssue={artifactIssue && { ...artifactIssue, recover: () => artifactQueue.recover(artifact.id) }}
                 onQuizSummary={id => api<QuizSummary>(`/artifacts/${id}/quiz-summary`)}
                 expanded={expanded} onExpand={() => setExpanded(!expanded)} onClose={() => { setPane(false); setExpanded(false) }} />
-              {artifact.data.type === 'material' && <div className="pane-actions"><button className="button primary" onClick={useMaterial}>Use as study source</button></div>}
+              {sourceMaterial && <div className="pane-actions"><button type="button" className="button primary" disabled={busy}
+                onClick={() => void useMaterial()}>{sourceNeedsNewSession ? 'Start a new session' : 'Use as study source'}</button></div>}
             </> : <div className="pane-empty"><div className="pane-heading"><strong>Learning workspace</strong><button type="button" className="icon-button" aria-label="Close learning workspace" onClick={() => setPane(false)}><X size={19} /></button></div>
               <div className="pane-empty-inner"><div className="pane-illustration"><PanelRight size={28} /></div><h2>Study side by side</h2><p>Open a file, deck, or roadmap here while you talk to your tutor.</p><button type="button" className="button" onClick={openExample}>Open example graph</button></div>
               {session?.materials.map(item => <button className="library-row" key={item.id} onClick={() => void showMaterial(item)}><FileText size={18} /><span><strong>{item.name}</strong></span></button>)}
@@ -1104,7 +1215,7 @@ export function App() {
         </div>
       </main>
 
-      {modal === 'settings' && data && <Dialog title="Settings" wide onClose={() => setModal(null)}>
+      {modal === 'settings' && data && <Dialog title="Settings" wide returnFocusRef={settingsReturnFocus} onClose={() => setModal(null)}>
         <Preferences tab={tab} data={data} selection={selection} onTab={setTab} onSelection={next => { setSelection(next); setConsent(false); setIssue('') }} onSettings={updateSettings} onIdentity={authChanged} onDataChange={refresh} />
       </Dialog>}
       {modal === 'plan-approval' && provider?.chatgptApproval && <ChatGPTApprovalDialog
@@ -1184,30 +1295,21 @@ export function App() {
           })
         }}>{deleteConfirmation ? 'Confirm delete project' : 'Delete project'}</button><button className="button primary" type="submit" disabled={dialogBusy}>Save changes</button></div>
       </form></Dialog>}
-      {modal === 'note' && <Dialog title={note ? 'Edit study note' : 'New study note'} wide onClose={() => setModal(null)}><form className="fields" onSubmit={event => {
+      {modal === 'note' && <Dialog title={note ? 'Edit study note' : 'New study note'} wide closeDisabled={dialogBusy} onClose={() => setModal(null)}><form className="fields" onSubmit={event => {
         event.preventDefault()
-        const fields = new FormData(event.currentTarget)
-        void dialogTask(async () => {
-          await api(note ? `/notes/${note.id}` : '/notes', note ? 'PATCH' : 'POST', {
-            title: fields.get('title'), content: fields.get('content'),
-            ...(!note && view === 'study' && session ? { sessionId: session.session.id } : {}),
-            ...(!note && scopedProjectId ? { projectId: scopedProjectId } : {}),
-          })
-          await refresh()
-          setModal(null)
-        })
-      }}><label>Title <input name="title" defaultValue={noteDraft?.title} maxLength={140} required autoFocus /></label><label>Note <textarea name="content" defaultValue={noteDraft?.content} rows={9} maxLength={60000} placeholder="Write in Markdown…" /></label>
-        {note?.content && <div className="note-study-actions" aria-label="Study from this note">
-          <button className="button" type="button" onClick={() => studyFromNote(note, 'personal')}><BookOpen size={15} /> Study note</button>
-          <button className="button" type="button" onClick={() => studyFromNote(note, 'flashcards')}><Layers size={15} /> Flashcards</button>
-          <button className="button" type="button" onClick={() => studyFromNote(note, 'quiz')}><Target size={15} /> Quiz</button>
+        submitNote(event.currentTarget)
+      }}><label>Title <input name="title" defaultValue={noteDraft?.title} maxLength={140} required autoFocus readOnly={dialogBusy} /></label><label>Note <textarea name="content" defaultValue={noteDraft?.content} rows={9} maxLength={60000} placeholder="Write in Markdown…" readOnly={dialogBusy} /></label>
+        {note && <div className="note-study-actions" aria-label="Study from this note">
+          <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'personal')}><BookOpen size={15} /> Study note</button>
+          <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'flashcards')}><Layers size={15} /> Flashcards</button>
+          <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'quiz')}><Target size={15} /> Quiz</button>
         </div>}
         {dialogIssue && <p className="notice error" role="alert">{dialogIssue}</p>}
         <div className="dialog-actions"><button className="button quiet" type="button" onClick={event => exportNote(event.currentTarget)}><Download size={15} /> Export Markdown</button>{note && <button className="button danger" type="button" disabled={dialogBusy} onClick={() => {
           if (!deleteConfirmation) { setDeleteConfirmation(true); return }
           void dialogTask(async () => { await api(`/notes/${note.id}`, 'DELETE'); await refresh(); setModal(null) })
         }}>{deleteConfirmation ? 'Confirm delete note' : 'Delete note'}</button>}<button className="button primary" type="submit" disabled={dialogBusy}>Save note</button></div></form></Dialog>}
-      {modal === 'session' && session && <Dialog title="Manage session" onClose={() => setModal(null)}><form className="fields" onSubmit={event => {
+      {modal === 'session' && session && <Dialog title="Manage session" onClose={() => setModal(null)} fallbackFocusRef={manageSessionRef}><form className="fields" onSubmit={event => {
         event.preventDefault()
         const fields = new FormData(event.currentTarget)
         const id = session.session.id

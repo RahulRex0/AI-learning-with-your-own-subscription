@@ -36,6 +36,7 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
     : undefined
   const canRefreshModels = credentialSource === 'user' ? Boolean(draft?.apiKey?.trim()) : provider?.enabled || !!provider?.chatgptApproval
   const modelOptions = provider && discovered?.providerId === provider.id ? discovered.models : provider?.models ?? []
+  const canSaveModel = !!draft && (draft.id !== 'chatgpt' || (provider?.enabled && provider.models.includes(draft.model)))
   const modelCapabilities = draft && provider && (
     provider.modelCapabilities?.[draft.model] ?? (provider.id !== 'chatgpt' || provider.defaultModel === draft.model ? provider.capabilities : undefined)
   )
@@ -59,7 +60,7 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
 
   function saveProvider(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft) return
+    if (!draft || !canSaveModel) return
     void action(async () => {
       const saved: ProviderSelection = draft.id === 'chatgpt' ? { ...draft, reasoningEffort: chosenEffort, credentialSource: undefined }
         : { ...draft, credentialSource, apiKey: credentialSource === 'user' ? draft.apiKey?.trim() || undefined : undefined }
@@ -146,7 +147,7 @@ export function Preferences({ tab, onTab, data, selection, onSelection, onSettin
                 {!provider.enabled && !provider.acceptsUserKey && provider.id !== 'chatgpt' && <p className="info-line"><Server size={16} /> Configure this endpoint in the server environment before generating a reply.</p>}
               </>
             )}
-            <div className="dialog-actions"><button className="button primary" type="submit" disabled={busy || !draft || (draft.id === 'chatgpt' && !provider?.enabled)}>Save model preference</button></div>
+            <div className="dialog-actions"><button className="button primary" type="submit" disabled={busy || !canSaveModel}>Save model preference</button></div>
           </form>
         </>
       )}

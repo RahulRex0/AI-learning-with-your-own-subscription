@@ -90,7 +90,10 @@ const upstream = createServer(async (request, response) => {
     }
 
     let reply = { text: 'The fixture tutor answered your question.', activity: 'learning', components: [] };
-    if (learnerRequest === 'Create a roadmap for artifact state checks.') {
+    if (learnerRequest === 'Help me study project-notes.txt.') {
+      const quote = 'A Python list is an ordered collection.';
+      reply = { ...reply, text: quote + ' [M1]', materialEvidence: [{ id: 'M1', quote }] };
+    } else if (learnerRequest === 'Create a roadmap for artifact state checks.') {
       reply = { text: 'Here is your roadmap.', activity: 'planning', components: [{
         type: 'roadmap', title: 'State checks roadmap', steps: [
           { title: 'Read the source', description: 'Read the fixture source.' },
