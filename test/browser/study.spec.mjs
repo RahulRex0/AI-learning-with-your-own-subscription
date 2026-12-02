@@ -119,6 +119,51 @@ test('a project keeps its session and attachment, the library previews it, and a
   expect((await sessionDetail(page)).session.projectId).toBe(detail.session.projectId);
 });
 
+test('tutor Markdown activates only exact server-provided citations', async ({ page }) => {
+  const sessionId = randomUUID();
+  const messageId = randomUUID();
+  const createdAt = new Date().toISOString();
+  const session = {
+    id: sessionId, title: 'Citation safety', mode: 'adaptive', projectId: null, parentSessionId: null,
+    archived: false, temporary: false, updatedAt: createdAt,
+  };
+  const content = [
+    'Supported citation [S1](<https://trusted.example/source>).',
+    'Blocked links: [private history](<https://attacker.example/collect?value=private-history>),',
+    '[trusted-looking text](<https://trusted.example/source>), [S2](<https://trusted.example/source>),',
+    '[local service](<http://127.0.0.1/admin>), [data target](<data:text/plain,private-history>),',
+    '[file target](<file:///etc/passwd>), and [script target](<javascript:alert(1)>).',
+  ].join(' ');
+  const detail = {
+    session,
+    messages: [{ id: messageId, role: 'assistant', content, activity: 'learning', createdAt }],
+    artifacts: [{
+      id: randomUUID(), sessionId, messageId, state: {}, stateVersion: 0, updatedAt: createdAt,
+      component: { type: 'sources', title: 'Web sources', sources: [{ title: '[S1] Trusted source', url: 'https://trusted.example/source' }] },
+    }],
+    materials: [], notes: [],
+  };
+  await page.route(isWorkspace, async route => {
+    const response = await route.fetch();
+    const workspace = await response.json();
+    workspace.sessions.unshift(session);
+    await route.fulfill({ response, json: workspace });
+  });
+  await page.route('**/api/sessions/' + sessionId, route => route.fulfill({ json: detail }));
+
+  await openStudy(page, '/?session=' + sessionId);
+  const answer = page.getByRole('article');
+  await expect(answer.getByRole('link', { name: 'S1', exact: true })).toHaveAttribute('href', 'https://trusted.example/source');
+  for (const label of ['private history', 'trusted-looking text', 'S2', 'local service', 'data target', 'file target', 'script target']) {
+    await expect(answer.getByRole('link', { name: label, exact: true })).toHaveCount(0);
+    await expect(answer.getByText(label, { exact: true })).toBeVisible();
+  }
+
+  await page.reload();
+  await expect(page.getByRole('article').getByRole('link', { name: 'S1', exact: true })).toHaveAttribute('href', 'https://trusted.example/source');
+  await expect(page.getByRole('article').getByRole('link', { name: 'private history', exact: true })).toHaveCount(0);
+});
+
 test('accepting the tutor’s flashcard offer saves an interactive deck in the same conversation', async ({ page }) => {
   await openStudy(page);
   await submit(page, 'Teach me Python list basics');
