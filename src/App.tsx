@@ -1208,9 +1208,37 @@ export function App() {
 
 type NoteDraft = { title: string; content: string }
 
-function Markdown({ content }: { content: string }) {
+function canonicalCitationUrl(value: string) {
+  try {
+    const url = new URL(value)
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? url.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function sourceCitationUrls(artifacts: Artifact[]) {
+  const sourceLists = artifacts.flatMap(({ component }) => component.type === 'sources' ? [component.sources] : [])
+  const citations = new Map<string, string>()
+  if (sourceLists.length !== 1) return citations
+  sourceLists[0].forEach((source, index) => {
+    const url = canonicalCitationUrl(source.url)
+    if (url) citations.set(`S${index + 1}`, url)
+  })
+  return citations
+}
+
+function Markdown({ content, citations }: { content: string; citations?: ReadonlyMap<string, string> }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={{
-    a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+    a: ({ node: _node, href, children }) => {
+      const label = typeof children === 'string' ? children
+        : Array.isArray(children) && children.length === 1 && typeof children[0] === 'string' ? children[0] : undefined
+      const allowed = label ? citations?.get(label) : undefined
+      const destination = href ? canonicalCitationUrl(href) : undefined
+      return allowed && destination === allowed
+        ? <a href={allowed} target="_blank" rel="noopener noreferrer">{children}</a>
+        : <span>{children}</span>
+    },
     img: ({ alt }) => <span>{alt ? `[Image: ${alt}]` : '[Image]'}</span>,
   }}>{content}</ReactMarkdown>
 }
@@ -1220,6 +1248,7 @@ function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onB
   onFlashcards: () => void; onBranch: (operation: BranchOperation) => void; busy: boolean
 }) {
   const cards = artifacts.length > 0 ? <div className="inline-artifacts">{artifacts.map(item => <ArtifactCard key={item.id} artifact={toArtifact(item)} onOpen={() => onArtifact(item)} />)}</div> : null
+  const citations = sourceCitationUrls(artifacts)
   return message.role === 'user' ? <>
     <div className="chat-user"><button type="button" className="icon-button tiny" aria-label="Edit in a new branch" title="Edit in a new branch" disabled={busy} onClick={() => onBranch('edit')}><Pencil size={15} /></button><div>{message.content}</div></div>
     {cards}
@@ -1230,7 +1259,7 @@ function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onB
         <button type="button" className="icon-button tiny" title="Save as note" aria-label="Save as note" onClick={() => onNote({ title: message.content.split('\n').find(Boolean)?.replace(/^#+\s*/, '').trim().slice(0, 100) || 'Study note', content: message.content })}><NotebookPen size={17} /></button>
       </div>
     </div>
-    <div className="message-copy"><Markdown content={message.content} /></div>
+    <div className="message-copy"><Markdown content={message.content} citations={citations} /></div>
     {cards}
     {!artifacts.some(item => item.component.type === 'flashcards') && flashcardOffer(message.content) &&
       <div className="inline-artifacts"><button type="button" className="button" disabled={busy} onClick={onFlashcards}>
