@@ -6,8 +6,20 @@ export const studyTextLimit = 240_000;
 const extractionTimeout = 24_000;
 const parallelLimit = 2;
 let extracting = 0;
+const extractingAccounts = new Set<string>();
+const extractingGuestAddresses = new Set<string>();
 
-export function extractMaterial(kind: Exclude<StudyFileKind, 'text'>, data: Buffer, mimeType: string): Promise<string> {
+export interface ExtractionOwner {
+  readonly accountId: string;
+  readonly guestAddress: string | null;
+}
+
+export function extractMaterial(owner: ExtractionOwner, kind: Exclude<StudyFileKind, 'text'>, data: Buffer, mimeType: string): Promise<string> {
+  const { accountId, guestAddress } = owner;
+  if (extractingAccounts.has(accountId)
+    || (guestAddress && extractingGuestAddresses.has(guestAddress))) {
+    throw new HttpError(429, 'Wait for your other file to finish processing before uploading another.');
+  }
   if (extracting >= parallelLimit) {
     throw new HttpError(503, 'Other files are being processed. Wait a moment and upload this file again.');
   }
@@ -18,6 +30,8 @@ export function extractMaterial(kind: Exclude<StudyFileKind, 'text'>, data: Buff
     resourceLimits: { maxOldGenerationSizeMb: 192 },
   });
   extracting += 1;
+  extractingAccounts.add(accountId);
+  if (guestAddress) extractingGuestAddresses.add(guestAddress);
 
   return new Promise<string>((resolve, reject) => {
     let outcome: { text: string } | { error: string; status: number } | undefined;
@@ -36,6 +50,8 @@ export function extractMaterial(kind: Exclude<StudyFileKind, 'text'>, data: Buff
     worker.once('exit', () => {
       clearTimeout(timer);
       extracting -= 1;
+      extractingAccounts.delete(accountId);
+      if (guestAddress) extractingGuestAddresses.delete(guestAddress);
       if (outcome && 'text' in outcome) resolve(outcome.text);
       else reject(new HttpError(outcome?.status ?? 422, outcome?.error ?? 'File processing ended before the text could be extracted.'));
     });

@@ -72,7 +72,10 @@ materialRoutes.post('/materials', async (req, res) => {
         throw new HttpError(422, 'Save this text file as UTF-8 and try again.');
       }
     } else {
-      content = await extractMaterial(format.kind, data, format.mimeType);
+      content = await extractMaterial({
+        accountId: user.id,
+        guestAddress: user.email === null ? (req.ip ?? 'unknown') : null,
+      }, format.kind, data, format.mimeType);
     }
   }
   const safeText = content?.replaceAll('\0', '').trim().slice(0, studyTextLimit);
