@@ -326,6 +326,7 @@ conversationRoutes.post('/sessions/:id/messages',
           },
         }, (text) => emit({ type: 'delta', text }), controller.signal, {
           onReady: startStream, correlationId: request?.id ?? token,
+          onReasoningSummary: text => emit({ type: 'reasoning_summary', text }),
         });
         if (controller.signal.aborted) return;
 

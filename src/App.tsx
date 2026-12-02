@@ -17,6 +17,7 @@ import { isStudyFile, studyFileFormat, studyFileTypes } from '../shared/uploads'
 import { api, encodeFile, HttpResponseError, stopTurn, streamMessage, TurnResponseError, turnStatus, type Artifact, type Knowledge, type Material, type Message, type Note, type Project, type Review, type SentMessage, type Session, type SessionDetail, type Settings, type Workspace } from './api'
 import { artifactStatePatch, ArtifactStateQueue, saveArtifactState, type ArtifactStateMutation } from './artifact-state'
 import { Composer } from './Composer'
+import { ReplyProgress, type ReplyPhase } from './ReplyProgress'
 import { Dialog } from './Dialog'
 import { ArtifactCard, LearningWorkspace, type WorkspaceAction, type WorkspaceArtifact } from './LearningWorkspace'
 import { Library } from './Library'
@@ -129,10 +130,13 @@ export function App() {
   const [note, setNote] = useState<Note>()
   const [selectedConcept, setSelectedConcept] = useState<Knowledge>()
   const [noteDraft, setNoteDraft] = useState<{ title: string; content: string }>()
-  const [busy, setBusy] = useState(false)
+  const [replyPhase, setReplyPhase] = useState<ReplyPhase>()
+  const busy = replyPhase !== undefined
   const [dialogBusy, setDialogBusy] = useState(false)
-  const [pending, setPending] = useState('')
+  const [pending, setPending] = useState<{ content: string; mode: Mode }>()
   const [delta, setDelta] = useState('')
+  const [reasoningSummary, setReasoningSummary] = useState('')
+  const [recentReasoning, setRecentReasoning] = useState<{ messageId: string; text: string }>()
   const [issue, setIssue] = useState('')
   const [turnNotice, setTurnNotice] = useState('')
   const [dialogIssue, setDialogIssue] = useState('')
@@ -172,6 +176,7 @@ export function App() {
   const dueCount = dueCards(data).length
   const current = modeInfo[mode]
   const currentSessionId = session?.session.id
+  const hasReasoning = Boolean(reasoningSummary.trim())
   const draftAccountId = data?.user.id
   const composerDraft = useMemo<ComposerDraft>(() => ({
     value, materialIds: linked.slice(0, 10).map(item => item.id), unuploadedFiles: files.length, mode, quizOptions, sourcesOnly, search, searchQuery,
@@ -238,7 +243,7 @@ export function App() {
 
   useEffect(() => {
     atEnd.current?.scrollIntoView({ behavior: 'instant', block: 'end' })
-  }, [pending, delta, session?.messages.length])
+  }, [pending, delta, hasReasoning, session?.messages.length])
 
   useEffect(() => {
     function shortcuts(event: KeyboardEvent) {
@@ -445,11 +450,14 @@ export function App() {
   }
 
   function stopResponse() {
+    const controller = sending.current
+    if (!controller || controller.signal.aborted) return
+    setReplyPhase('stopping')
     const active = sendingTurn.current
     if (active && !active.stopping) {
       active.stopping = stopTurn(active.sessionId, active.requestId).then(() => true).catch(() => false)
     }
-    sending.current?.abort()
+    controller.abort()
     if (!active) setTurnNotice('Stopped before requesting a reply. Your draft is ready to send.')
   }
 
@@ -479,11 +487,12 @@ export function App() {
     const controller = new AbortController()
     sending.current = controller
     loadingSession.current++
-    setBusy(true)
+    setReplyPhase('preparing')
     setIssue('')
     setTurnNotice('')
-    setPending(content)
+    setPending({ content, mode: activity ? activity.action.type === 'flashcards' ? 'flashcards' : 'quiz' : mode })
     setDelta('')
+    setReasoningSummary('')
     let active = activity?.detail ?? session
     const materialIds = activity ? [] : linked.map(item => item.id)
     try {
@@ -504,7 +513,10 @@ export function App() {
       }
       const activeId = active.session.id
       let submittedDraft = { ...composerDraft, parentSessionId: undefined, temporary: false }
-      for (const file of activity ? [] : files) {
+      const filesToUpload = activity ? [] : files
+      if (controller.signal.aborted) return
+      if (filesToUpload.length) setReplyPhase('uploading')
+      for (const file of filesToUpload) {
         if (controller.signal.aborted) return
         const uploadId = materialUploadId(file, activeId)
         const pending = [...new Set([...(readDraft(accountId, activeId)?.pendingMaterialIds ?? []), uploadId])].slice(-10)
@@ -541,17 +553,23 @@ export function App() {
       if (fingerprint) saveTurn(accountId, activeId, { id: requestId, fingerprint, draftRevision })
       const run: NonNullable<typeof sendingTurn.current> = { sessionId: activeId, requestId }
       sendingTurn.current = run
+      setReplyPhase('waiting')
 
       let result: SentMessage
       let recovered = false
+      let latestSummary = ''
       try {
-        result = await streamMessage(activeId, { ...payload, requestId }, text => setDelta(previous => previous + text), controller.signal)
+        result = await streamMessage(activeId, { ...payload, requestId }, text => setDelta(previous => previous + text), controller.signal, text => {
+          latestSummary = text
+          setReasoningSummary(text)
+        })
       } catch (error) {
         if (error instanceof HttpResponseError && error.code === 'context_too_large') {
           forgetTurn(accountId, activeId, requestId)
           volatileTurns.current.delete(volatileKey)
           throw error
         }
+        if (!controller.signal.aborted) setReplyPhase('recovering')
         let stopped = await run.stopping
         let status = await checkTurn(activeId, requestId)
         if (run.stopping && stopped === undefined) {
@@ -578,6 +596,7 @@ export function App() {
       forgetTurn(accountId, activeId, requestId)
       volatileTurns.current.delete(volatileKey)
       result = rememberTurnArtifacts(result)
+      if (latestSummary.trim()) setRecentReasoning({ messageId: result.assistantMessage.id, text: latestSummary })
       const currentDetail = active
       setSession(previous => mergeTurn(previous?.session.id === activeId ? previous : currentDetail, result))
       const next = result.answeredQuiz ? undefined : activity
@@ -624,9 +643,10 @@ export function App() {
     } finally {
       sendingTurn.current = null
       sending.current = null
-      setBusy(false)
-      setPending('')
+      setReplyPhase(undefined)
+      setPending(undefined)
       setDelta('')
+      setReasoningSummary('')
       if (!activity) setConsent(false)
     }
   }
@@ -865,6 +885,7 @@ export function App() {
       next = await api<Workspace>('/workspace?archived=true')
     } catch (error) {
       if (!(error instanceof HttpResponseError) || error.status !== 401) throw error
+      setRecentReasoning(undefined)
       artifactQueue.clear()
       newSession(undefined, 'adaptive', false)
       setData(undefined)
@@ -874,6 +895,7 @@ export function App() {
       return
     }
     if (data?.user.id === next.user.id) { setData(rememberArtifacts(next)); return }
+    setRecentReasoning(undefined)
     artifactQueue.clear()
     newSession(undefined, next.settings.defaultMode, false)
     setData(rememberArtifacts(next))
@@ -934,7 +956,7 @@ export function App() {
     files={files} setFiles={setFiles} linkedMaterials={linked} removeLinked={id => setLinked(previous => previous.filter(item => item.id !== id))}
     onSend={() => void send()} onStop={stopResponse} onProvider={() => showSettings('provider')}
     onReviewPlanApproval={() => { checkPlanApproval() }}
-    provider={provider} model={selection?.model} ready={providerReady} loading={loading} busy={busy} search={search}
+    provider={provider} model={selection?.model} ready={providerReady} loading={loading} busy={busy} stopping={replyPhase === 'stopping'} search={search}
     planEffort={planEfforts?.length ? {
       options: planEfforts, defaultEffort: planModelCapabilities?.defaultReasoningEffort, value: planEffort,
       onChange: reasoningEffort => setSelection(previous => previous && { ...previous, reasoningEffort }),
@@ -1026,13 +1048,19 @@ export function App() {
                 <div className="thread-scroll"><div className="thread">
                   {session?.messages.map(item => <ChatMessage
                     key={item.id} message={item} artifacts={session.artifacts.filter(component => component.messageId === item.id)}
+                    reasoningSummary={recentReasoning?.messageId === item.id ? recentReasoning.text : undefined}
                     onArtifact={openArtifact} onNote={showNote} busy={busy}
                     onBranch={operation => { setBranch({ message: item, operation }); showModal('branch') }}
                     onFlashcards={() => {
                       void runActivity({ type: 'flashcards', message: item }).catch(error => setIssue(error.message))
                     }} />)}
-                  {pending && <div className="chat-user"><div>{pending}</div></div>}
-                  {pending && <div className="chat-assistant pending"><div className="tutor-byline"><BrandMark size={14} /><strong>Study AI</strong><span className="activity-badge">{delta ? 'Responding' : 'Thinking'}</span></div>{delta && <div className="message-copy"><Markdown content={delta} /></div>}</div>}
+                  {pending && <div className="chat-user"><div>{pending.content}</div></div>}
+                  {pending && replyPhase && <div className="chat-assistant pending">
+                    <div className="tutor-byline"><BrandMark size={14} /><strong>Study AI</strong></div>
+                    <ReplyProgress phase={replyPhase} mode={pending.mode} streaming={Boolean(delta.trim())} hasReasoning={hasReasoning} />
+                    {hasReasoning && <ReasoningSummary text={reasoningSummary} open />}
+                    {delta && <div className="message-copy"><Markdown content={delta} /></div>}
+                  </div>}
                   <div ref={atEnd} />
                 </div></div>
                 <div className="thread-composer">{composer}</div>
@@ -1247,9 +1275,17 @@ function Markdown({ content, citations }: { content: string; citations?: Readonl
   }}>{content}</ReactMarkdown>
 }
 
-function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onBranch, busy }: {
+function ReasoningSummary({ text, open }: { text: string; open?: boolean }) {
+  return <details className="reply-reasoning" open={open}>
+    <summary>Reasoning summary</summary>
+    <div className="reply-reasoning-copy"><div className="message-copy"><Markdown content={text} /></div></div>
+  </details>
+}
+
+function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onBranch, busy, reasoningSummary }: {
   message: Message; artifacts: Artifact[]; onArtifact: (artifact: Artifact) => void; onNote: (draft: NoteDraft) => void
   onFlashcards: () => void; onBranch: (operation: BranchOperation) => void; busy: boolean
+  reasoningSummary?: string
 }) {
   const cards = artifacts.length > 0 ? <div className="inline-artifacts">{artifacts.map(item => <ArtifactCard key={item.id} artifact={toArtifact(item)} onOpen={() => onArtifact(item)} />)}</div> : null
   const citations = sourceCitationUrls(artifacts)
@@ -1263,6 +1299,7 @@ function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onB
         <button type="button" className="icon-button tiny" title="Save as note" aria-label="Save as note" onClick={() => onNote({ title: message.content.split('\n').find(Boolean)?.replace(/^#+\s*/, '').trim().slice(0, 100) || 'Study note', content: message.content })}><NotebookPen size={17} /></button>
       </div>
     </div>
+    {reasoningSummary && <ReasoningSummary text={reasoningSummary} />}
     <div className="message-copy"><Markdown content={message.content} citations={citations} /></div>
     {cards}
     {!artifacts.some(item => item.component.type === 'flashcards') && flashcardOffer(message.content) &&

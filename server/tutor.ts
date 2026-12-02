@@ -21,6 +21,7 @@ type TutorOptions = {
   contextWindowTokens?: number;
   timeoutMs?: number;
   onReady?: () => void;
+  onReasoningSummary?: (text: string) => void;
   onDiagnostic?: (fields: ReturnType<typeof diagnosticRecord>) => void;
 };
 
@@ -723,8 +724,13 @@ async function tutorReply(input: TutorInput, intent: InteractionIntent, trace: T
     }
   } : undefined;
 
-  async function request(messages: ModelMessage[], prompt: string, receive?: (token: string) => void, attemptSignal = signal) {
-    const result = await generate(provider, prompt, messages, receive, attemptSignal, { responseSchema, maxOutputTokens, timeoutMs: options.timeoutMs });
+  async function request(
+    messages: ModelMessage[], prompt: string, receive?: (token: string) => void, attemptSignal = signal,
+    onReasoningSummary?: (text: string) => void,
+  ) {
+    const result = await generate(provider, prompt, messages, receive, attemptSignal, {
+      responseSchema, maxOutputTokens, timeoutMs: options.timeoutMs, onReasoningSummary,
+    });
     trace.completion = result.completion;
     trace.retryCount = (trace.retryCount ?? 0) + result.retryCount;
     for (const metric of ['inputTokens', 'outputTokens', 'totalTokens'] as const) {
@@ -734,7 +740,8 @@ async function tutorReply(input: TutorInput, intent: InteractionIntent, trace: T
     return result.text;
   }
 
-  let raw = await request(context.messages, system, preview);
+  const summarizeReasoning = activityMode !== 'quiz' && intent !== 'practice' && !grading && !answerFromEvidence;
+  let raw = await request(context.messages, system, preview, signal, summarizeReasoning ? options.onReasoningSummary : undefined);
   let reply = read(raw);
   if (calculationInputs.length && !showsCalculationResult(reply.text, calculationInputs)) {
     const timeout = AbortSignal.timeout(Math.min(options.timeoutMs ?? 30_000, 30_000));

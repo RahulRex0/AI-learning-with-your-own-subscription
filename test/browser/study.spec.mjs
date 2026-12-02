@@ -308,9 +308,13 @@ test('Next question keeps a fixed-length quiz in its original session and reopen
 
 test('retrying an interrupted turn after refresh keeps the draft, attachment and request ID', async ({ page }) => {
   const requests = [];
+  const releaseFirstRequest = Promise.withResolvers();
   let uploads = 0;
   await page.route(isTurn, async route => {
-    if (route.request().method() === 'POST') requests.push(route.request().postDataJSON());
+    if (route.request().method() === 'POST') {
+      requests.push(route.request().postDataJSON());
+      if (requests.length === 1) await releaseFirstRequest.promise;
+    }
     await route.continue();
   });
   await page.route('**/api/materials', async route => {
@@ -323,7 +327,18 @@ test('retrying an interrupted turn after refresh keeps the draft, attachment and
   await page.locator('input[type=file]').setInputFiles({
     name: filename, mimeType: 'text/plain', buffer: Buffer.from('Notes about Python lists.'),
   });
-  await submit(page, prompt);
+  try {
+    await submit(page, prompt);
+    await expect.poll(() => requests.length).toBe(1);
+    await expect(page.getByRole('status').filter({ hasText: 'Preparing your reply…' })).toBeVisible();
+    await expect(page.locator('.thread').getByText(prompt, { exact: true })).toHaveCount(1);
+    await expect(editor(page)).toHaveCount(0);
+    await expect(page.locator('.thread-composer').getByText('browser-fixture', { exact: true })).toBeVisible();
+    await expect(button(page, 'Stop response')).toHaveCount(1);
+    await expect(button(page, 'Send message')).toHaveCount(0);
+  } finally {
+    releaseFirstRequest.resolve();
+  }
   await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
   await expect(button(page, 'Send message')).toBeEnabled();
   expect(requests).toHaveLength(1);
@@ -336,6 +351,7 @@ test('retrying an interrupted turn after refresh keeps the draft, attachment and
   await button(page, 'Send message').click();
   // The completed message renders after the stream confirms the save.
   await expect(page.getByRole('article').getByText(fixtureReply, { exact: true })).toBeVisible();
+  await expect(editor(page)).toHaveValue('');
   expect(currentSession(page)).toBe(id);
   expect(requests).toHaveLength(2);
   expect(requests[0].requestId).toMatch(/^[0-9a-f-]{36}$/u);
@@ -419,6 +435,9 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   const requests = [];
   const approvals = [];
   let granted = false;
+  let createdSession;
+  const firstSummary = 'Compare the examples.';
+  const finalSummary = 'Compare the examples and identify a shared pattern.';
 
   // Fake account approval and cloud inference here. Test the real OAuth adapter separately in siwc.test.ts.
   await page.route(isWorkspace, async route => {
@@ -438,19 +457,28 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
     granted = true;
     await route.fulfill({ status: 204 });
   });
+  await page.route('**/api/sessions', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const response = await route.fetch();
+    if (response.ok()) createdSession = await response.json();
+    await route.fulfill({ response });
+  });
   await page.route(isTurn, async route => {
     const payload = route.request().postDataJSON();
     requests.push(payload);
     const id = new URL(route.request().url()).pathname.split('/').at(-2);
-    const side = await page.request.get('/api/sessions/' + id);
-    const { session } = await side.json();
+    expect(createdSession?.id).toBe(id);
     const createdAt = new Date().toISOString();
     const text = 'ChatGPT fixture answer ' + requests.length;
     const userMessage = { id: randomUUID(), role: 'user', content: payload.content, createdAt };
     const assistantMessage = { id: randomUUID(), role: 'assistant', content: text, createdAt, provider: 'chatgpt', model };
     const events = [
+      ...(requests.length === 1 ? [
+        { type: 'reasoning_summary', text: firstSummary },
+        { type: 'reasoning_summary', text: finalSummary },
+      ] : []),
       { type: 'delta', text },
-      { type: 'done', session, userMessage, assistantMessage, artifacts: [] },
+      { type: 'done', session: createdSession, userMessage, assistantMessage, artifacts: [] },
     ];
     await route.fulfill({ contentType: 'application/x-ndjson', body: events.map(event => JSON.stringify(event)).join('\n') + '\n' });
   });
@@ -475,10 +503,19 @@ test('ChatGPT plan consent is one-time and each request uses the selected reason
   await expect(page.getByText('Using ChatGPT plan')).toBeVisible();
   await expect(editor(page)).toHaveValue('Practice with the ChatGPT fixture.');
   await button(page, 'Send message').click();
-  await expect(page.getByText('ChatGPT fixture answer 1', { exact: true })).toBeVisible();
+  const firstReply = page.getByRole('article').filter({ hasText: 'ChatGPT fixture answer 1' });
+  await expect(firstReply).toBeVisible();
+  const summary = firstReply.getByText('Reasoning summary', { exact: true });
+  await expect(summary).toBeVisible();
+  await expect(firstReply.getByText(finalSummary, { exact: true })).toBeHidden();
+  await summary.click();
+  await expect(firstReply.getByText(finalSummary, { exact: true })).toBeVisible();
+  await expect(firstReply.getByText(firstSummary, { exact: true })).toHaveCount(0);
   await effort.selectOption('');
   await submit(page, 'A second ChatGPT fixture prompt.');
-  await expect(page.getByText('ChatGPT fixture answer 2', { exact: true })).toBeVisible();
+  const secondReply = page.getByRole('article').filter({ hasText: 'ChatGPT fixture answer 2' });
+  await expect(secondReply).toBeVisible();
+  await expect(secondReply.getByText('Reasoning summary', { exact: true })).toHaveCount(0);
   expect(approvals).toEqual([{ connectionId, approved: true }]);
   expect(requests.map(payload => payload.chatgptConnectionId)).toEqual([connectionId, connectionId]);
   expect(requests.map(payload => payload.provider.reasoningEffort)).toEqual(['xhigh', undefined]);

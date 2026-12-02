@@ -305,15 +305,34 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     assert.deepEqual(catalog?.capabilities.reasoningEfforts, planEfforts);
     assert.deepEqual(catalog?.modelCapabilities['gpt-6.2-sol']?.reasoningEfforts, ['low', 'medium', 'high']);
 
-    assert.deepEqual(inferenceReasoning, [undefined, undefined]);
+    assert.deepEqual(inferenceReasoning, [{ summary: 'auto' }, undefined]);
     const before = inferenceCount;
+    const reasoning = { item_id: 'reasoning_fixture', output_index: 0, summary_index: 0 };
+    const prefix = 'Compare the examples.';
+    const rest = ' Identify the common pattern.';
+    inferenceResponses.push(eventStream(
+      frame({ type: 'response.reasoning_text.delta', ...reasoning, delta: 'fixture private reasoning' }),
+      frame({ type: 'response.reasoning_summary_text.delta', ...reasoning, delta: prefix }),
+      frame({ type: 'response.reasoning_summary_text.delta', ...reasoning, delta: rest }),
+      frame({ type: 'response.reasoning_summary_text.done', ...reasoning, text: prefix + rest }),
+      frame({ type: 'response.output_text.delta', delta: JSON.stringify({ text: 'Learning', activity: 'learning', components: [] }) }),
+      frame({ type: 'response.completed' }),
+    ));
     const selected = await request(messagePath, { method: 'POST', body: {
       ...message, provider: { ...selection, reasoningEffort: 'xhigh' },
     } });
     assert.equal(selected.status, 200);
-    assert.match(await selected.text(), /"type":"done"/);
+    const body = await selected.text();
+    assert.doesNotMatch(body, /fixture private reasoning/u);
+    const events = body.trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events.filter(event => event.type === 'reasoning_summary'), [
+      { type: 'reasoning_summary', text: prefix },
+      { type: 'reasoning_summary', text: prefix + rest },
+    ]);
+    assert.equal(events.at(-1)?.type, 'done');
+    assert.equal(events.at(-1)?.assistantMessage.content, 'Learning');
     assert.equal(inferenceCount - before, 1);
-    assert.deepEqual(inferenceReasoning.at(-1), { effort: 'xhigh' });
+    assert.deepEqual(inferenceReasoning.at(-1), { effort: 'xhigh', summary: 'auto' });
 
     assert.equal((await generate(model, 'Act as a tutor.', turn)).text, 'Learning');
     assert.equal(inferenceReasoning.at(-1), undefined);
@@ -379,13 +398,44 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     assert.deepEqual(chunks, ['Learn', 'ing']);
     chunks.length = 0;
 
+    const summaries: string[] = [];
     inferenceResponses.push(eventStream(frame({ type: 'response.completed', response: { status: 'completed', output: [
-      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Internal analysis' }] },
+      {
+        type: 'reasoning',
+        summary: [{ type: 'summary_text', text: 'Public fixture summary.' }],
+        content: [{ type: 'reasoning_text', text: 'fixture private reasoning' }],
+      },
       { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Learning' }] },
     ] } })));
-    assert.equal((await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk))).text, 'Learning');
+    const complete = await generate(model, 'Act as a tutor.', turn, chunk => chunks.push(chunk), undefined, {
+      onReasoningSummary: summary => summaries.push(summary),
+    });
+    assert.equal(complete.text, 'Learning');
     assert.deepEqual(chunks, ['Learning']);
+    assert.deepEqual(summaries, ['Public fixture summary.']);
+    assert.deepEqual(inferenceReasoning.at(-1), { summary: 'auto' });
     assert.equal(inferenceCount - before, 2);
+  });
+
+  await t.test('retries an unsupported public summary request with its explicit reasoning effort intact', async () => {
+    const before = inferenceCount;
+    const summaries: string[] = [];
+    const requested = resolveProvider({ ...selection, reasoningEffort: 'xhigh' }, owner.id, connectionId);
+    const options = { onReasoningSummary: (text: string) => summaries.push(text) };
+    inferenceResponses.push(
+      Response.json({ error: { code: 'unsupported_parameter', param: 'reasoning.summary', message: 'Unsupported summary.' } }, { status: 400 }),
+      eventStream(
+        frame({ type: 'response.reasoning_text.delta', delta: 'fixture private reasoning' }),
+        frame({ type: 'response.output_text.delta', delta: 'Learning' }),
+        frame({ type: 'response.completed' }),
+      ),
+      Response.json({ error: { code: 'unsupported_parameter', param: 'input', message: 'Unsupported input.' } }, { status: 400 }),
+    );
+    assert.equal((await generate(requested, 'Act as a tutor.', turn, undefined, undefined, options)).text, 'Learning');
+    assert.deepEqual(inferenceReasoning.slice(before), [{ effort: 'xhigh', summary: 'auto' }, { effort: 'xhigh' }]);
+    assert.deepEqual(summaries, []);
+    await assert.rejects(generate(requested, 'Act as a tutor.', turn, undefined, undefined, options), { status: 400 });
+    assert.equal(inferenceCount - before, 3);
   });
 
   await t.test('reads headerless ChatGPT streams and still requires a completed response', async () => {

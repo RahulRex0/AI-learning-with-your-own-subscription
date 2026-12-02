@@ -32,6 +32,7 @@ interface Props {
   ready: boolean
   loading: boolean
   busy: boolean
+  stopping: boolean
   search: boolean
   searchAvailable: boolean
   onSearch: (search: boolean) => void
@@ -58,6 +59,7 @@ export function Composer(props: Props) {
   const cloudProvider = props.ready && !chatgptPlan && props.provider?.funding !== 'local' ? props.provider : undefined
   const canSend = Boolean(props.value.trim() || props.files.length || props.linkedMaterials.length)
   const showApprovalPrompt = cloudProvider && canSend && !props.consent && approvalPromptFor === cloudProvider.id
+  const modelName = props.provider?.modelNames?.[props.model ?? ''] || props.model || props.provider?.name
 
   function requestSend() {
     if (!canSend || locked) return
@@ -75,6 +77,18 @@ export function Composer(props: Props) {
     requestSend()
   }
 
+  if (props.busy) {
+    return <div className="composer-block">
+      <div className="composer-waiting">
+        {modelName && <div className="composer-waiting-model"><Cpu size={16} aria-hidden="true" /><span>{modelName}</span></div>}
+        <button className="button composer-stop" type="button" disabled={props.stopping} onClick={props.onStop}>
+          <Square size={12} fill="currentColor" aria-hidden="true" />
+          {props.stopping ? 'Stopping…' : 'Stop response'}
+        </button>
+      </div>
+    </div>
+  }
+
   return (
     <div className="composer-block">
       <form className="composer" onSubmit={submit} onClick={event => {
@@ -84,7 +98,7 @@ export function Composer(props: Props) {
           {props.files.map((file, index) => <FileChip file={file} key={`${file.name}-${index}`} disabled={locked} remove={() => props.setFiles(props.files.filter((_, i) => i !== index))} />)}
           {props.linkedMaterials.map(file => <span className="file-chip" key={file.id}><Paperclip size={13} /><span>{file.name}</span><button type="button" disabled={locked} title={`Remove ${file.name}`} aria-label={`Remove ${file.name}`} onClick={() => props.removeLinked(file.id)}><X size={14} /></button></span>)}
         </div>}
-        <textarea ref={messageField} rows={2} aria-label="Message your tutor" disabled={props.loading} readOnly={props.busy} value={props.value} placeholder={props.placeholder} onChange={event => props.setValue(event.target.value)} maxLength={learnerMessageLimit} onKeyDown={event => {
+        <textarea ref={messageField} rows={2} aria-label="Message your tutor" disabled={props.loading} value={props.value} placeholder={props.placeholder} onChange={event => props.setValue(event.target.value)} maxLength={learnerMessageLimit} onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault()
             requestSend()
@@ -118,8 +132,8 @@ export function Composer(props: Props) {
               </select>
               <ChevronDown className="effort-chevron" size={13} aria-hidden="true" />
             </span>}
-            <button type="button" className="tool-button provider-button" disabled={locked} onClick={props.onProvider} title="Choose AI provider and model"><Cpu size={16} /><span>{props.ready ? (props.provider?.modelNames?.[props.model ?? ''] || props.model || props.provider?.name) : 'Choose model'}</span><ChevronDown size={13} /></button>
-            {props.busy ? <button type="button" className="send-button" title="Stop response" aria-label="Stop response" onClick={props.onStop}><Square size={15} fill="currentColor" /></button> : <button className="send-button" title="Send message" aria-label="Send message" type="submit" disabled={locked || !canSend}><ArrowUp size={20} /></button>}
+            <button type="button" className="tool-button provider-button" disabled={locked} onClick={props.onProvider} title="Choose AI provider and model"><Cpu size={16} /><span>{props.ready ? modelName : 'Choose model'}</span><ChevronDown size={13} /></button>
+            <button className="send-button" title="Send message" aria-label="Send message" type="submit" disabled={locked || !canSend}><ArrowUp size={20} /></button>
           </div>
         </div>
         {props.quizOptions && <QuizSetup options={props.quizOptions} onChange={props.onQuizOptions} busy={locked} />}

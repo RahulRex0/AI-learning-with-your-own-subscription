@@ -199,6 +199,11 @@ input[type='checkbox'], input[type='radio'], input[type='range'] { accent-color:
   background: color-mix(in srgb, var(--surface) 96%, var(--accent-bg));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 14%, transparent), var(--shadow);
 }
+.composer-waiting { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 11px; padding: 7px 8px 7px 13px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+.composer-waiting-model { min-width: 0; color: var(--muted); font-size: 12.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-waiting-model svg { margin-inline-end: 5px; color: var(--primary); vertical-align: text-bottom; }
+.composer-stop { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-width: 44px; min-height: 44px; padding: 7px 11px; border: 1px solid var(--action-bg); border-radius: 9px; background: var(--action-bg); color: var(--on-action); font-size: 12.5px; font-weight: 800; white-space: nowrap; }
+.composer-stop:hover:not(:disabled) { background: var(--action-hover); border-color: var(--action-hover); color: var(--on-action); }
 .composer textarea { display: block; resize: vertical; width: 100%; min-height: 58px; max-height: 230px; border: 0; background: transparent; color: var(--text); caret-color: var(--primary); padding: 1px 8px 5px; outline: none; border-radius: 7px; font-size: 15.5px; font-weight: 650; }
 .composer textarea::placeholder { color: var(--muted-soft); opacity: 1; }
 .composer-tools, .composer-options, .composer-submit { display: flex; align-items: center; gap: 5px; min-width: 0; }
@@ -273,6 +278,23 @@ input[type='checkbox'], input[type='radio'], input[type='range'] { accent-color:
 .tutor-byline .brand-mark { width: 27px; height: 27px; border-radius: 8px; }
 .tutor-byline .brand-mark > span { top: 3px; right: 5px; }
 .tutor-byline strong { font-weight: 850; }
+.reply-progress { display: inline-flex; align-items: center; gap: 10px; max-width: 100%; margin-top: 10px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--accent-bg) 40%, var(--surface)); color: var(--primary-strong); font-size: 13px; font-weight: 750; line-height: 1.4; }
+.reply-progress-dots { display: inline-flex; flex: 0 0 auto; gap: 3px; color: var(--primary); }
+.reply-progress-dots span { width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .7; }
+.reply-progress-copy { display: grid; min-width: 0; gap: 3px; }
+.reply-progress-detail { color: var(--muted); font-size: 12px; font-weight: 600; }
+.reply-reasoning { width: min(100%, 580px); margin-top: 10px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--muted); }
+.reply-reasoning > summary { color: var(--primary-strong); font-size: 13px; font-weight: 800; cursor: pointer; }
+.reply-reasoning-copy { max-height: 14rem; overflow-y: auto; font-size: 13px; scrollbar-width: thin; }
+@media (prefers-reduced-motion: no-preference) {
+  .reply-progress-dots span { animation: reply-progress-pulse 1.55s ease-in-out infinite; }
+  .reply-progress-dots span:nth-child(2) { animation-delay: 130ms; }
+  .reply-progress-dots span:nth-child(3) { animation-delay: 260ms; }
+}
+@keyframes reply-progress-pulse {
+  0%, 60%, 100% { transform: translateY(0); opacity: .52; }
+  28% { transform: translateY(-2px); opacity: 1; }
+}
 .activity-badge { padding: 2px 7px; background: var(--accent-bg); color: var(--primary-strong); border-radius: 5px; font-size: 11px; font-weight: 850; text-transform: capitalize; }
 .chat-message-actions { display: flex; align-items: center; gap: 3px; margin-left: auto; }
 .message-copy { line-height: 1.7; margin-top: 10px; overflow-wrap: anywhere; }

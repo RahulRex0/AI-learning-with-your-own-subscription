@@ -1,18 +1,24 @@
 import { expect, test } from '@playwright/test';
 
 const artifactPatch = /\/api\/artifacts\/[^/]+$/u;
+const turnRequest = /\/api\/sessions\/[^/]+\/messages$/u;
+const turnStatus = /\/api\/sessions\/[^/]+\/turns\/[^/]+$/u;
+const roadmapPrompt = 'Create a roadmap for artifact state checks.';
+const button = (page, name) => page.getByRole('button', { name, exact: true });
+const editor = page => page.getByRole('textbox', { name: 'Message your tutor' });
 const openRoadmap = page => page.getByRole('button', { name: /State checks roadmap/u }).click();
 const roadmap = page => page.getByRole('region', { name: 'Roadmap' });
 const progress = page => roadmap(page).getByRole('progressbar');
 const complete = page => roadmap(page).getByRole('button', { name: 'Mark complete', exact: true });
 const undo = page => roadmap(page).getByRole('button', { name: 'Mark incomplete', exact: true });
 
-async function setup(page) {
+async function setup(page, afterSend) {
   await page.goto('/');
-  await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeEnabled();
-  await page.getByRole('button', { name: 'Plan', exact: true }).click();
-  await page.getByRole('textbox', { name: 'Message your tutor' }).fill('Create a roadmap for artifact state checks.');
-  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(button(page, 'Settings')).toBeEnabled();
+  await button(page, 'Plan').click();
+  await editor(page).fill(roadmapPrompt);
+  await button(page, 'Send message').click();
+  await afterSend?.();
   await expect(progress(page)).toHaveAttribute('aria-valuenow', '0');
 }
 
@@ -29,7 +35,59 @@ test.beforeEach(async ({ page, baseURL }) => {
 });
 
 test('rapid roadmap changes stay visible, can recover a failed save, and survive reload and undo', async ({ page }) => {
-  await setup(page);
+  const releaseFirstTurn = Promise.withResolvers();
+  const releaseStop = Promise.withResolvers();
+  const turns = [];
+  const stops = [];
+  let heldTurnPath;
+  let stopped = false;
+  await page.route(turnRequest, async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    turns.push(route.request().postDataJSON());
+    if (turns.length !== 1) return route.continue();
+    heldTurnPath = new URL(route.request().url()).pathname.replace(/\/messages$/u, '/turns/' + turns[0].requestId);
+    await releaseFirstTurn.promise;
+    await route.abort('aborted').catch(() => undefined);
+  });
+  await page.route(turnStatus, async route => {
+    if (new URL(route.request().url()).pathname !== heldTurnPath) return route.continue();
+    // The intercepted send never reaches the server. Keep its cancellation in the browser fixture too.
+    if (route.request().method() === 'DELETE') {
+      stops.push(route.request().url());
+      await releaseStop.promise;
+      stopped = true;
+      return route.fulfill({ status: 204 });
+    }
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ json: stopped ? { status: 'interrupted', stopped: true } : { status: 'in-progress' } });
+    }
+    await route.continue();
+  });
+  await setup(page, async () => {
+    try {
+      await expect.poll(() => turns.length).toBe(1);
+      await expect(page.getByRole('status').filter({ hasText: 'Preparing your study plan…' })).toBeVisible();
+      await expect(page.locator('.thread').getByText(roadmapPrompt, { exact: true })).toHaveCount(1);
+      await expect(editor(page)).toHaveCount(0);
+      const stop = button(page, 'Stop response');
+      await expect(stop).toHaveCount(1);
+      await stop.click();
+      await expect(page.getByRole('status').filter({ hasText: 'Stopping the reply…' })).toBeVisible();
+      await expect(editor(page)).toHaveCount(0);
+      await expect.poll(() => stops.length).toBe(1);
+      expect(stops[0]).toMatch('/turns/' + turns[0].requestId);
+    } finally {
+      releaseFirstTurn.resolve();
+      releaseStop.resolve();
+    }
+    await expect(page.getByRole('status').filter({ hasText: 'Stopped the reply. Your draft is ready to send.' })).toBeVisible();
+    await expect(editor(page)).toHaveValue(roadmapPrompt);
+    await expect(button(page, 'Stop response')).toHaveCount(0);
+    await button(page, 'Send message').click();
+  });
+  expect(turns).toHaveLength(2);
+  expect(turns[1].requestId).not.toBe(turns[0].requestId);
+  await expect(editor(page)).toHaveValue('');
   const arrived = Promise.withResolvers();
   const release = Promise.withResolvers();
   const requests = [];

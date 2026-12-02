@@ -4,7 +4,7 @@ import { HttpError } from './http.js';
 import { assertInferenceAllowed, canUseSharedInference, reserveInference } from './inference-access.js';
 import { schemaForProvider, unpackSchemaOptionals } from './provider-output.js';
 import { cachedSiwcConnection, localPlanOrigin, refreshSiwcModels, siwcAccess } from './siwc.js';
-import { planApi, planFailure, planHttpFailure, planReasoningEfforts, type PlanModel } from './siwc-oauth.js';
+import { planApi, planFailure, planHttpFailure, planModelSchema, planReasoningEfforts, type PlanModel } from './siwc-oauth.js';
 
 interface Config {
   name: string;
@@ -400,11 +400,14 @@ type ApiEvent = {
     status?: string;
     error?: { code?: unknown };
     incomplete_details?: { reason?: unknown };
-    output?: { type?: string; role?: string; content?: TextBlock[] }[];
+    output?: { type?: string; role?: string; content?: TextBlock[]; summary?: TextBlock[] }[];
     usage?: ApiUsage;
   };
   choices?: ChatCompletionChoice[];
   delta?: string | { type?: string; text?: unknown; stop_reason?: unknown };
+  text?: unknown;
+  output_index?: unknown;
+  summary_index?: unknown;
   part?: TextBlock;
   content?: TextBlock[];
   stop_reason?: unknown;
@@ -430,6 +433,8 @@ export interface GenerationOptions {
   responseSchema?: Record<string, unknown>;
   maxOutputTokens?: number;
   timeoutMs?: number;
+  /** Latest cumulative text from the provider's public reasoning summary. */
+  onReasoningSummary?: (text: string) => void;
 }
 
 class ResponseStreamInterrupted extends Error {}
@@ -558,6 +563,41 @@ function textBlocks(blocks: unknown, type: string): string {
   return Array.isArray(blocks) ? blocks.map(block => block?.type === type && typeof block.text === 'string' ? block.text : '').join('') : '';
 }
 
+const maxReasoningSummaryCharacters = 3500;
+
+function collectReasoningSummary(onSummary: (text: string) => void) {
+  const parts = new Map<string, { outputIndex: number; summaryIndex: number; text: string }>();
+  let previous = '';
+  function publish(text: string) {
+    const snapshot = text.slice(0, maxReasoningSummaryCharacters);
+    if (!snapshot.trim() || snapshot === previous) return;
+    previous = snapshot;
+    onSummary(snapshot);
+  }
+  return {
+    update(event: ApiEvent) {
+      const isDelta = event.type === 'response.reasoning_summary_text.delta';
+      const chunk = isDelta ? event.delta : event.type === 'response.reasoning_summary_text.done' ? event.text : undefined;
+      if (typeof chunk !== 'string' || !chunk) return;
+      const outputIndex = counted(event.output_index) ?? 0;
+      const summaryIndex = counted(event.summary_index) ?? 0;
+      const key = outputIndex + ':' + summaryIndex;
+      const part = parts.get(key);
+      if (!part && parts.size >= 32) return;
+      const prefix = isDelta ? part?.text ?? '' : '';
+      parts.set(key, { outputIndex, summaryIndex, text: (prefix + chunk).slice(0, maxReasoningSummaryCharacters) });
+      const snapshot = [...parts.values()].sort((a, b) => a.outputIndex - b.outputIndex || a.summaryIndex - b.summaryIndex)
+        .map(part => part.text).join('\n\n');
+      publish(snapshot);
+    },
+    complete(output: NonNullable<ApiEvent['response']>['output']) {
+      if (!Array.isArray(output)) return;
+      publish(output.flatMap(item => item?.type === 'reasoning' && Array.isArray(item.summary) ? item.summary : [])
+        .flatMap(part => part?.type === 'summary_text' && typeof part.text === 'string' ? [part.text] : []).join('\n\n'));
+    },
+  };
+}
+
 function chatgptIncomplete(response: ApiEvent['response']): never {
   const reason = response?.incomplete_details?.reason;
   if (reason === 'max_output_tokens') throw providerStop('ChatGPT', 'provider_token_limit');
@@ -565,7 +605,7 @@ function chatgptIncomplete(response: ApiEvent['response']): never {
   throw providerStop('ChatGPT', 'provider_incomplete');
 }
 
-async function readChatGPTStream(response: Response, signal: AbortSignal, onText?: (delta: string) => void): Promise<ResponseData> {
+async function readChatGPTStream(response: Response, signal: AbortSignal, onText?: (delta: string) => void, onSummary?: (text: string) => void): Promise<ResponseData> {
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   // The direct ChatGPT route can omit Content-Type. The event reader still requires response.completed.
   if (mediaType && mediaType !== 'text/event-stream') {
@@ -574,6 +614,7 @@ async function readChatGPTStream(response: Response, signal: AbortSignal, onText
   }
 
   const collector = collectText(onText);
+  const summaries = onSummary && collectReasoningSummary(onSummary);
   for await (const data of responseEvents(response, signal)) {
     if (data === doneEvent) break;
     const event = parseEvent(data);
@@ -599,9 +640,11 @@ async function readChatGPTStream(response: Response, signal: AbortSignal, onText
         throw providerStop('ChatGPT', 'provider_refused');
       }
       const final = messages?.map(item => textBlocks(item.content, 'output_text')).join('');
+      summaries?.complete(output);
       return { text: collector.complete('ChatGPT', final), usage: updateUsage('chatgpt', undefined, event.response?.usage) };
     }
     if (event.type === 'response.output_text.delta') collector.append(event.delta);
+    else summaries?.update(event);
   }
   throw new ResponseStreamInterrupted('The response stream ended before completion.');
 }
@@ -719,22 +762,55 @@ function withTimeout(duration: number, signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-async function fetchProvider(provider: ResolvedProvider, path: string, options: RequestInit): Promise<Response> {
+type PlanErrorDetails = { code?: unknown; param?: unknown; message?: unknown };
+
+function rejectsReasoningSummary(error?: PlanErrorDetails): boolean {
+  return error?.param === 'reasoning.summary' || error?.param === 'reasoning[summary]'
+    || (typeof error?.message === 'string'
+      && /\breasoning[.\s_]summar(?:y|ies)\b/iu.test(error.message)
+      && /\b(?:unsupported|not support(?:ed)?|unknown parameter|unrecognized|not allowed)\b/iu.test(error.message));
+}
+
+function planRequestError(error: HttpError): ProviderError {
+  return new ProviderError(error.message, error.status, error.status === 429 ? 'usage_limit_exceeded' : 'provider_error');
+}
+
+async function fetchProvider(
+  provider: ResolvedProvider,
+  path: string,
+  options: RequestInit & { signal: AbortSignal },
+  summaryBody?: string,
+): Promise<{ response: Response; summary: 'requested' | 'fallback' | 'omitted' }> {
   try {
     const headers = providerHeaders(provider);
-    if (provider.id === 'chatgpt') {
-      const { accessToken } = await siwcAccess(provider.accountId!, provider.model, options.signal ?? undefined, provider.chatgptConnectionId, provider.reasoningEffort);
-      headers.authorization = 'Bearer ' + accessToken;
-      headers.accept = 'text/event-stream';
+    const send = (body = options.body) => fetch(`${provider.url}${path}`, { ...options, body, redirect: 'error', headers });
+    if (provider.id !== 'chatgpt') {
+      const response = await send();
+      checkedResponse(response, provider);
+      return { response, summary: 'omitted' };
     }
-    const response = await fetch(`${provider.url}${path}`, { ...options, redirect: 'error', headers });
-    if (provider.id === 'chatgpt') {
-      if (!response.ok) {
-        const error = await planHttpFailure(response);
-        throw new ProviderError(error.message, error.status, error.status === 429 ? 'usage_limit_exceeded' : 'provider_error');
-      }
-    } else checkedResponse(response, provider);
-    return response;
+
+    const { accessToken, row } = await siwcAccess(provider.accountId!, provider.model, options.signal, provider.chatgptConnectionId, provider.reasoningEffort);
+    headers.authorization = 'Bearer ' + accessToken;
+    headers.accept = 'text/event-stream';
+    const metadata = summaryBody && Array.isArray(row.models)
+      ? planModelSchema.safeParse(row.models.find(model => model?.id === provider.model)) : undefined;
+    const canRequestSummary = metadata?.success && planReasoningEfforts(metadata.data).some(effort => effort !== 'none');
+    const response = await send(canRequestSummary ? summaryBody : undefined);
+    if (response.ok) return { response, summary: canRequestSummary ? 'requested' : 'omitted' };
+    if (!canRequestSummary || (response.status !== 400 && response.status !== 422)) {
+      throw planRequestError(await planHttpFailure(response));
+    }
+
+    const details = await readResponseBody(response, options.signal, 16_384)
+      .then(raw => (JSON.parse(raw) as { error?: PlanErrorDetails } | null)?.error).catch(() => undefined);
+    if (!rejectsReasoningSummary(details)) {
+      throw planRequestError(planFailure(response.status, typeof details?.code === 'string' ? details.code : undefined));
+    }
+    options.signal.throwIfAborted();
+    const fallback = await send();
+    if (!fallback.ok) throw planRequestError(await planHttpFailure(fallback));
+    return { response: fallback, summary: 'fallback' };
   } catch (error) {
     if (options.signal?.aborted) throw options.signal.reason;
     if (error instanceof ProviderError || error instanceof HttpError) throw error;
@@ -763,7 +839,9 @@ export async function generate(
   // One conservative token per serialized UTF-8 byte, including schema and
   // messages, plus output and framing. Use actual upstream usage when provided.
   const serializedBody = JSON.stringify(body);
-  const estimatedTokens = Buffer.byteLength(serializedBody) + maxOutputTokens + 256;
+  let summaryBody = provider.id === 'chatgpt' && options.onReasoningSummary && provider.reasoningEffort !== 'none'
+    ? JSON.stringify({ ...body, reasoning: { effort: provider.reasoningEffort, summary: 'auto' } }) : undefined;
+  const estimatedTokens = Buffer.byteLength(summaryBody ?? serializedBody) + maxOutputTokens + 256;
   const requestSignal = withTimeout(timeoutMs, signal);
   const request = { method: 'POST', body: serializedBody, signal: requestSignal };
   let outputStarted = false;
@@ -771,6 +849,11 @@ export async function generate(
     outputStarted = true;
     onText?.(delta);
   };
+  const forwardSummary = options.onReasoningSummary && ((text: string) => {
+    outputStarted = true;
+    options.onReasoningSummary?.(text);
+  });
+  let fallbackCount = 0;
   for (let attempt = 0; ; attempt++) {
     let release: Awaited<ReturnType<typeof reserveInference>> | undefined;
     let result: ResponseData | undefined;
@@ -778,16 +861,20 @@ export async function generate(
       requestSignal.throwIfAborted();
       release = await reserveInference(provider, estimatedTokens, requestSignal);
       requestSignal.throwIfAborted();
-      const response = await fetchProvider(provider, path, request);
+      const { response, summary } = await fetchProvider(provider, path, request, summaryBody);
+      if (summary === 'fallback') {
+        summaryBody = undefined;
+        fallbackCount += 1;
+      }
       result = await (provider.id === 'chatgpt'
-        ? readChatGPTStream(response, requestSignal, forward)
+        ? readChatGPTStream(response, requestSignal, forward, summary === 'requested' ? forwardSummary : undefined)
         : readStandardResponse(response, provider, requestSignal, forward));
       requestSignal.throwIfAborted();
       return {
         text: unpackSchemaOptionals(provider.id, schema ? options.responseSchema : undefined, result.text),
         completion: 'completed',
         usage: result.usage,
-        retryCount: attempt,
+        retryCount: attempt + fallbackCount,
       };
     } catch (error) {
       if (requestSignal.aborted) {
@@ -827,7 +914,7 @@ export async function getProviderModels(
   const provider = resolveProvider({ id, model: config?.models[0] || 'model-discovery', apiKey, credentialSource }, accountId);
   await assertInferenceAllowed(provider);
   const requestSignal = withTimeout(10_000, signal);
-  const response = await fetchProvider(provider, '/models', { method: 'GET', signal: requestSignal });
+  const { response } = await fetchProvider(provider, '/models', { method: 'GET', signal: requestSignal });
   const event = parseEvent(await readResponseBody(response, requestSignal, 3_000_000));
   if (!Array.isArray(event?.data)) throw new ProviderError('The model service returned an invalid model list.');
   const names = event.data.flatMap((entry) => typeof entry?.id === 'string' && modelPattern.test(entry.id) && !isCloudOllamaModel(id, entry.id) ? [entry.id] : []);

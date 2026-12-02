@@ -34,6 +34,7 @@ export interface Workspace {
 export interface SessionDetail { session: Session; messages: Message[]; artifacts: Artifact[]; materials: Material[]; notes: Note[] }
 type StreamEvent =
   | { type: 'delta'; text: string }
+  | { type: 'reasoning_summary'; text: string }
   | { type: 'done'; userMessage: Message; assistantMessage: Message; artifacts: Artifact[]; session: Session; answeredQuiz?: Artifact; continuedQuiz?: Artifact; notice?: string }
   | { type: 'error'; error: string; code?: string; details?: Record<string, number> }
 export type SentMessage = Extract<StreamEvent, { type: 'done' }>
@@ -71,6 +72,7 @@ export async function streamMessage(
   body: unknown,
   onDelta: (text: string) => void,
   signal: AbortSignal,
+  onReasoningSummary?: (text: string) => void,
 ): Promise<SentMessage> {
   const res = await fetch(`/api/sessions/${id}/messages`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
@@ -85,6 +87,7 @@ export async function streamMessage(
     if (!line.trim()) return
     const event: StreamEvent = JSON.parse(line)
     if (event.type === 'delta') onDelta(event.text)
+    if (event.type === 'reasoning_summary' && typeof event.text === 'string') onReasoningSummary?.(event.text)
     if (event.type === 'error') throw new TurnResponseError(event.error, event.code, event.details)
     if (event.type === 'done') result = event
   }
