@@ -1,6 +1,6 @@
 # Tutor policy and evaluation
 
-The current tutor policy version is `2026-12-05.1`. Completed assistant messages record the policy version and the server-selected interaction intent. Older messages can have empty values.
+The current tutor policy version is `2026-12-05.3`. Completed assistant messages record the policy version and the server-selected interaction intent. Older messages can have empty values.
 
 | Intent | Operation |
 | --- | --- |
@@ -15,7 +15,7 @@ Tutor and grade responses require complete, schema-validated JSON. The parser su
 
 ## Adaptive progression
 
-Adaptive Study and continuous adaptive quizzes use server-selected actions. An initial check diagnoses one skill. After an assisted pass, a fresh question checks independent performance. After two unsuccessful attempts, the tutor can show a worked example and offer another question. An independent pass can lead to a question that applies the skill in a new situation.
+Adaptive Study opens a broad teaching goal with a short study plan and begins its first step with a plain-language explanation and a worked example. The current unfinished step stays available across modes. After some lessons, the app offers an optional question or flashcard review for the material just taught. When a learner says they do not know how, the tutor walks through the current problem step by step without adding a question. Showing an active check’s solution marks it as revealed without recording graded evidence. Explicit practice and continuous adaptive quizzes use server-selected actions, starting with a check for one skill. After an assisted pass, a fresh question checks independent performance. After two unsuccessful attempts, the tutor can show a worked example and offer another question. An independent pass can lead to a question that applies the skill in a new situation.
 
 Two distinct independent passes, including a transfer question, mark a skill provisional and queue a check after seven days. An independent pass on a due check verifies the skill and schedules the next one after 30 days. A graded miss or assisted pass on a due check returns the skill to practice. Flashcard ratings update card schedules separately. Freshness checks screen repeated question text after normalization. Reviewers should also look for paraphrases, answer leakage, and whether an item genuinely requires applying the skill.
 
