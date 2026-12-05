@@ -1,8 +1,8 @@
-import { ArrowUpRight, BookOpen, Clock3, FileText, Layers, LineChart, Map, NotebookPen, Plus, Search, Sparkles } from 'lucide-react'
+import { ArrowUpRight, BookOpen, CalendarClock, Clock3, FileText, Layers, LineChart, Map, NotebookPen, Plus, Search, Sparkles } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { studyFileAccept } from '../shared/uploads'
 import { api, type Artifact, type Knowledge, type Material, type Note, type Project, type Session, type Workspace } from './api'
-import { dueCards, formatDate, modeInfo } from './study'
+import { dueCards, dueRetentionChecks, formatDate, masteryStatusLabels, modeInfo } from './study'
 
 interface Props {
   view: 'library' | 'reviews' | 'history' | 'project'
@@ -13,12 +13,13 @@ interface Props {
   openMaterial: (material: Material) => void
   openNote: (note?: Note) => void
   openKnowledge: (concept: Knowledge) => void
+  checkRetention: (concept: Knowledge) => void
   openExample: () => void
   upload: (files: File[]) => void
   importDeck: (file: File) => void
 }
 
-export function Library({ view, data, project, openSession, openArtifact, openMaterial, openNote, openKnowledge, openExample, upload, importDeck }: Props) {
+export function Library({ view, data, project, openSession, openArtifact, openMaterial, openNote, openKnowledge, checkRetention, openExample, upload, importDeck }: Props) {
   const [query, setQuery] = useState('')
   const [includeArchived, setIncludeArchived] = useState(false)
   const [searchResult, setSearchResult] = useState<{ term: string; sessions: Session[] }>()
@@ -47,8 +48,9 @@ export function Library({ view, data, project, openSession, openArtifact, openMa
   const scopedSessionIds = new Set(data.sessions.filter(inScope).map(session => session.id))
   const decks = data.artifacts.filter(artifact => (view !== 'project' || scopedSessionIds.has(artifact.sessionId)) && ['flashcards', 'roadmap'].includes(artifact.component.type) && matches(artifact.component.title))
   const due = dueCards(data)
+  const dueRetention = view === 'reviews' ? dueRetentionChecks(data) : []
   const title = { library: 'Study library', reviews: 'Revision queue', history: 'Session history', project: project?.title ?? 'Project' }[view]
-  const summary = { library: 'Find the study materials, decks, roadmaps, and notes you have saved.', reviews: 'Review your due cards and revisit concepts that need practice.', history: 'Search and resume your previous study sessions.', project: 'Keep related sessions and study materials in one place.' }[view]
+  const summary = { library: 'Find the study materials, decks, roadmaps, and notes you have saved.', reviews: 'Review due cards, check retention, and revisit concepts that need practice.', history: 'Search and resume your previous study sessions.', project: 'Keep related sessions and study materials in one place.' }[view]
 
   return <section className="library-page">
     <div className="page-heading"><h1>{title}</h1><p>{summary}</p></div>
@@ -77,11 +79,22 @@ export function Library({ view, data, project, openSession, openArtifact, openMa
       {view === 'library' && !query && <div className="list-section"><h2>Interactive example</h2><button className="library-row" onClick={openExample}><LineChart size={19} /><span><strong>Velocity over time</strong><small>Adjust acceleration and see how the graph changes.</small></span><ArrowUpRight size={16} /></button></div>}
     </>}
     {view === 'reviews' && <>
+      {dueRetention.length > 0 && <div className="list-section"><h2>Due retention checks</h2>
+        {dueRetention.map(concept => <button type="button" className="library-row" key={concept.id} onClick={() => checkRetention(concept)}>
+          <CalendarClock size={19} /><span><strong>Check retention for {concept.concept}</strong>{concept.projectId && <small>{data.projects.find(project => project.id === concept.projectId)?.title}</small>}</span><ArrowUpRight size={16} />
+        </button>)}
+      </div>}
       <div className="list-section"><h2>Due cards</h2>
         {due.length ? due.map(({ artifact, card, index }) => <button className="library-row" key={`${artifact.id}:${index}`} onClick={() => openArtifact(artifact, index)}><Clock3 size={19} /><span><strong>{card.front}</strong><small>{artifact.component.title}</small></span><ArrowUpRight size={16} /></button>) : <p className="empty-line">You’re caught up. New and due cards will appear here.</p>}
       </div>
       <div className="list-section"><h2>Knowledge progress</h2>
-        {data.knowledge.length ? data.knowledge.map(concept => <button type="button" className="library-row knowledge-row" key={concept.id} onClick={() => openKnowledge(concept)}><Sparkles size={19} /><span><strong>{concept.concept}</strong><small>{concept.misconception || `${concept.evidenceCount} assessment${concept.evidenceCount !== 1 ? 's' : ''}`}</small></span><span className="knowledge-score">{Math.round(concept.mastery)}%</span><progress value={concept.mastery} max={100} aria-label={`${concept.concept} estimated mastery`} /><ArrowUpRight size={16} /></button>) : <p className="empty-line">Complete an assessment to start tracking what you know.</p>}
+        {data.knowledge.length ? data.knowledge.map(concept => <button type="button" className="library-row knowledge-row" key={concept.id} onClick={() => openKnowledge(concept)}>
+          <Sparkles size={19} /><span><strong>{concept.concept}</strong><small>{[
+            concept.masteryStatus && masteryStatusLabels[concept.masteryStatus],
+            concept.misconception || `${concept.evidenceCount} assessment${concept.evidenceCount !== 1 ? 's' : ''}`,
+          ].filter(Boolean).join(' · ')}</small></span><span className="knowledge-score">{Math.round(concept.mastery)}%</span>
+          <progress value={concept.mastery} max={100} aria-label={`${concept.concept} estimated mastery`} /><ArrowUpRight size={16} />
+        </button>) : <p className="empty-line">Complete an assessment to start tracking what you know.</p>}
       </div>
     </>}
   </section>

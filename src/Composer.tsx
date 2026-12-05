@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { ArrowUp, BrainCircuit, ChevronDown, Cpu, Globe2, Paperclip, Square, X } from 'lucide-react'
+import { ArrowUp, BrainCircuit, CalendarClock, ChevronDown, Cpu, Globe2, Paperclip, Square, X } from 'lucide-react'
 import { learnerMessageLimit, type ProviderInfo, type ReasoningEffort } from '../shared/protocol'
 import type { QuizOptions } from '../shared/quiz'
 import { isStudyFile, studyFileAccept, studyFileFormat, studyFileTypes } from '../shared/uploads'
@@ -45,6 +45,7 @@ interface Props {
   onSourcesOnly: (active: boolean) => void
   quizOptions?: QuizOptions
   onQuizOptions: (options: QuizOptions) => void
+  retentionCheck?: { concept?: string; cancel: () => void }
 }
 
 export function Composer(props: Props) {
@@ -95,7 +96,10 @@ export function Composer(props: Props) {
       <form className="composer" onSubmit={submit} onClick={event => {
         if (event.target === event.currentTarget) messageField.current?.focus()
       }}>
-        {(props.files.length > 0 || props.linkedMaterials.length > 0) && <div className="attachments">
+        {(props.retentionCheck || props.files.length > 0 || props.linkedMaterials.length > 0) && <div className="attachments">
+          {props.retentionCheck && <span className="file-chip"><CalendarClock size={14} /><span>Retention check{props.retentionCheck.concept ? ` · ${props.retentionCheck.concept}` : ''}</span>
+            <button type="button" disabled={locked} title="Cancel retention check" aria-label="Cancel retention check" onClick={() => { props.retentionCheck?.cancel(); messageField.current?.focus() }}><X size={14} /></button>
+          </span>}
           {props.files.map((file, index) => <FileChip file={file} key={`${file.name}-${index}`} disabled={locked} remove={() => props.setFiles(props.files.filter((_, i) => i !== index))} />)}
           {props.linkedMaterials.map(file => <span className="file-chip" key={file.id}><Paperclip size={13} /><span>{file.name}</span><button type="button" disabled={locked} title={`Remove ${file.name}`} aria-label={`Remove ${file.name}`} onClick={() => props.removeLinked(file.id)}><X size={14} /></button></span>)}
         </div>}

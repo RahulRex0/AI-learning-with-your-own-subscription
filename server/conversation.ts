@@ -2,11 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { credentialSourceSchema, modeSchema, providerIdSchema, type Activity, type Component, type ProviderSelection } from '../shared/protocol.js';
-import { quizOptionsSchema, quizRunSchema, type QuizRun } from '../shared/quiz.js';
+import { quizOptionsSchema, quizOutcomeSchema, quizRunSchema, type QuizRun } from '../shared/quiz.js';
 import { rateLimit, type Account } from './auth.js';
 import { artifactFields, messageFields, pool, sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, ownedSession, storageLimitError, uuid, type StudySession } from './http.js';
-import { publicArtifact, recordAssessment, type Artifact } from './learning.js';
+import { publicArtifact, recordAssessment, resolveConcept, type Artifact } from './learning.js';
 import { getProviderCatalog, getProviderModels, ProviderError, resolveProvider, type ModelMessage } from './providers.js';
 import { requireSiwcContextApproval } from './siwc.js';
 import { isSearchAvailable, runTutor } from './tutor.js';
@@ -16,6 +16,10 @@ import { assertInferenceAllowed } from './inference-access.js';
 import { diagnostic } from './diagnostics.js';
 import { savedProviderSchema } from './workspace.js';
 import { beginTurn, cancelTurn, completeTurn, monitorTurn, readCompletedTurn, releaseTurn, turnStatus } from './turns.js';
+import {
+  adaptiveAttemptsFor, adaptiveCheckpointSchema, adaptiveFeedbackSchema, isAdaptivePractice, purposeOf,
+  selectNextAction, startsAdaptiveQuiz, startsGuidedStudy, type TeachingAction,
+} from './teaching-policy.js';
 
 const apiKeySchema = z.string().trim().min(1).max(2048);
 const quizScopeSchema = z.object({
@@ -28,6 +32,7 @@ const requestSchema = z.object({
   mode: modeSchema.optional(),
   continueQuizId: uuid.optional(),
   answerQuizId: uuid.optional(),
+  teachingReviewConceptId: uuid.optional(),
   quizOptions: quizOptionsSchema.optional(),
   provider: savedProviderSchema.extend({ apiKey: apiKeySchema.optional() }).optional(),
   chatgptConnectionId: uuid.optional(),
@@ -41,6 +46,9 @@ const requestSchema = z.object({
   path: ['content'], message: 'Written answers must be 2,000 characters or fewer.',
 }).refine(({ quizOptions, answerQuizId, continueQuizId }) => !quizOptions || (!answerQuizId && !continueQuizId), {
   path: ['quizOptions'], message: 'Choose quiz settings when starting a new quiz.',
+}).refine(({ teachingReviewConceptId, answerQuizId, continueQuizId, quizOptions, mode }) =>
+  !teachingReviewConceptId || (!answerQuizId && !continueQuizId && !quizOptions && (!mode || mode === 'adaptive')), {
+  path: ['teachingReviewConceptId'], message: 'Start a retention check in Adaptive Study.',
 });
 
 function selectProvider(requested: ProviderSelection | undefined, user: Account) {
@@ -74,12 +82,24 @@ async function getQuizContinuation(session: StudySession, userId: string, artifa
     ORDER BY (id=$3) DESC, updated_at DESC LIMIT $5`,
     [session.id, userId, artifactId, run?.id ?? null, run ? 20 : 8],
   );
+  const adaptive = adaptiveCheckpointSchema.safeParse(current.state.adaptive).data;
+  const outcome = quizOutcomeSchema.safeParse(current.state.quizOutcome).data;
+  const feedback = adaptiveFeedbackSchema.safeParse(current.state.adaptiveFeedback).data;
   return {
     topic: (run && typeof current.state.quizTopic === 'string' ? current.state.quizTopic : undefined) ?? current.component.concept ?? current.component.title,
     multipleChoice: current.component.options.length > 0,
     previousQuestions: rows.map(item => item.question),
     run,
     scope: quizScopeSchema.safeParse(current.state.quizScope).data,
+    teachingAction: adaptive && outcome ? selectNextAction({
+      skill: { id: adaptive.conceptId, concept: current.component.concept ?? current.component.title },
+      purpose: adaptive.purpose,
+      attempts: typeof current.state.attempts === 'number' ? current.state.attempts : 0,
+      outcome,
+      question: current.component.question,
+      goal: adaptive.goal,
+      ...feedback,
+    }) : undefined,
   };
 }
 
@@ -92,11 +112,37 @@ async function getWrittenQuestion(session: StudySession, userId: string, artifac
   if (question.options.length) throw new HttpError(422, 'Choose an option for this question.');
   if (artifact.state.done === true) throw new HttpError(409, 'This question already has feedback.');
   const run = quizRunSchema.safeParse(artifact.state.quizRun).data;
+  const adaptive = adaptiveCheckpointSchema.safeParse(artifact.state.adaptive).data;
+  const attempts = typeof artifact.state.attempts === 'number' ? artifact.state.attempts : 0;
+  const maxAttempts = adaptive ? adaptiveAttemptsFor(adaptive.purpose) : run ? 3 : 1;
   return {
     id: artifact.id, question: question.question, concept: question.concept ?? question.title,
     expectedAnswer: question.explanation, run, scope: quizScopeSchema.safeParse(artifact.state.quizScope).data,
-    allowRetry: run ? (typeof artifact.state.attempts !== 'number' || artifact.state.attempts < 2) : undefined,
+    adaptive, maxAttempts, allowRetry: attempts + 1 < maxAttempts,
   };
+}
+
+async function getTeachingReview(user: Account, session: StudySession, conceptId: string) {
+  if (session.temporary || user.settings.memoryEnabled === false) {
+    throw new HttpError(422, 'Retention checks use learning memory. Open a saved study session with memory enabled.');
+  }
+  const { rows: [skill] } = await pool.query<{ id: string; concept: string; verificationDueAt: Date; due: boolean }>(`
+    SELECT id,concept,verification_due_at AS "verificationDueAt",COALESCE(verification_due_at<=now(),false) AS due
+    FROM concepts WHERE id=$1 AND user_id=$2 AND project_id IS NOT DISTINCT FROM $3`,
+  [conceptId, user.id, session.projectId]);
+  if (!skill) throw new HttpError(404, 'This skill is not available in the current project.');
+  if (!skill.due) throw new HttpError(409, 'This skill is not due for a retention check.');
+  const { rows } = await pool.query<{ question: string; scope: unknown }>(`
+    SELECT a.component->>'question' AS question,a.state->'quizScope' AS scope
+    FROM artifacts a JOIN study_sessions s ON s.id=a.session_id AND s.user_id=a.user_id
+    WHERE a.user_id=$1 AND s.project_id IS NOT DISTINCT FROM $2 AND NOT s.temporary
+      AND a.component->>'type'='quiz' AND a.state->'adaptive'->>'conceptId'=$3
+    ORDER BY a.updated_at DESC LIMIT 8`, [user.id, session.projectId, conceptId]);
+  const action: TeachingAction = {
+    kind: 'delayed', skill: { id: skill.id, concept: skill.concept },
+    verificationDueAt: skill.verificationDueAt.toISOString(), previousQuestions: rows.map(row => row.question),
+  };
+  return { action, scope: quizScopeSchema.safeParse(rows[0]?.scope).data };
 }
 
 async function getHistory(userId: string, session: StudySession): Promise<ContextMessage[]> {
@@ -152,7 +198,7 @@ async function getKnowledge(user: Account, projectId: string | null, content: st
   if (temporary || user.settings.memoryEnabled === false) return [];
   const { rows } = await pool.query<{ concept: string; mastery: number; misconception: string | null; dueAt: Date; attempts: number }>(`
     SELECT concept,mastery,misconception,due_at AS "dueAt",evidence_count AS attempts FROM concepts
-    WHERE user_id=$1 AND (project_id IS NOT DISTINCT FROM $2 OR
+    WHERE user_id=$1 AND evidence_count > 0 AND (project_id IS NOT DISTINCT FROM $2 OR
       (project_id IS NULL AND strpos(lower($3),left(lower(concept),50))>0))
     ORDER BY (strpos(lower($3),left(lower(concept),50))>0) DESC,
       (misconception IS NOT NULL) DESC,(due_at<=now()) DESC,updated_at DESC LIMIT 14`,
@@ -174,7 +220,7 @@ async function getMaterials(userId: string, session: StudySession, ids: string[]
   if (uniqueIds.some((id) => !rows.some((item) => item.id === id))) {
     throw new HttpError(404, 'One or more selected study materials could not be found.');
   }
-  return rows.map(({ name, content }) => ({ name, content }));
+  return rows;
 }
 
 function sameTurnHash({ requestId: _id, consent: _consent, provider, ...body }: z.infer<typeof requestSchema>) {
@@ -264,7 +310,16 @@ conversationRoutes.post('/sessions/:id/messages',
 
       const quiz = payload.continueQuizId ? await getQuizContinuation(session, user.id, payload.continueQuizId) : undefined;
       const written = payload.answerQuizId ? await getWrittenQuestion(session, user.id, payload.answerQuizId) : undefined;
-      const { sourceMode, materialIds } = quiz?.scope ?? written?.scope ?? payload;
+      const mode = quiz || written ? 'quiz' : payload.mode ?? session.mode;
+      if (payload.quizOptions && mode !== 'quiz') throw new HttpError(422, 'Quiz settings are available only in Quiz mode.');
+      if (payload.teachingReviewConceptId && mode !== 'adaptive') {
+        throw new HttpError(422, 'Retention checks are available in Adaptive Study.');
+      }
+      const teachingReview = payload.teachingReviewConceptId
+        ? await getTeachingReview(user, session, payload.teachingReviewConceptId) : undefined;
+      const savedReviewScope = !payload.materialIds.length && payload.sourceMode === 'mixed' && !payload.search
+        ? teachingReview?.scope : undefined;
+      const { sourceMode, materialIds } = quiz?.scope ?? written?.scope ?? savedReviewScope ?? payload;
       if (payload.search && sourceMode === 'materials' && !quiz?.scope && !written) {
         throw new HttpError(422, 'Choose mixed sources before enabling web research.');
       }
@@ -279,11 +334,14 @@ conversationRoutes.post('/sessions/:id/messages',
       }
       if (controller.signal.aborted || (!request && res.destroyed)) return;
 
-      const mode = quiz || written ? 'quiz' : payload.mode ?? session.mode;
-      if (payload.quizOptions && mode !== 'quiz') throw new HttpError(422, 'Quiz settings are available only in Quiz mode.');
       const quizRun: QuizRun | undefined = quiz?.run
         ? { ...quiz.run, number: quiz.run.number + 1 }
         : payload.quizOptions ? { id: randomUUID(), number: 1, options: payload.quizOptions } : undefined;
+      const initialAdaptive = !quiz && !written && (mode === 'adaptive' && startsGuidedStudy(payload.content)
+        || mode === 'quiz' && (payload.quizOptions ? isAdaptivePractice(payload.quizOptions) : startsAdaptiveQuiz(payload.content)));
+      const goal = initialAdaptive ? payload.content.trim().split(/\r?\n/u, 1)[0].slice(0, 380) : undefined;
+      const teachingAction: TeachingAction | undefined = teachingReview?.action ?? quiz?.teachingAction
+        ?? (initialAdaptive ? { kind: 'diagnose', goal } : undefined);
       const emit = (event: object) => {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
       };
@@ -304,9 +362,11 @@ conversationRoutes.post('/sessions/:id/messages',
           mode,
           continueQuiz: quiz,
           quizOptions: quizRun?.options,
+          teachingAction,
           answerQuiz: written ? {
             question: written.question, concept: written.concept, expectedAnswer: written.expectedAnswer, answer: payload.content,
             questionType: written.run?.options.questionType, allowRetry: written.allowRetry,
+            ...(written.adaptive ? { adaptive: true } : {}),
           } : undefined,
           activityContext,
           sourceMode: written ? undefined : sourceMode,
@@ -335,20 +395,23 @@ conversationRoutes.post('/sessions/:id/messages',
             'SELECT project_id FROM study_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE', [session.id, user.id],
           );
           if (!active) throw new HttpError(404, 'This study session was deleted.');
+          if (teachingReview && active.project_id !== session.projectId) {
+            throw new HttpError(409, 'This session changed projects. Start the retention check from Knowledge progress again.');
+          }
           if (controller.signal.aborted) throw controller.signal.reason;
           let answeredQuiz: Artifact | undefined;
-          let masteryScore: number | undefined;
+          const useMemory = !session.temporary && user.settings.memoryEnabled !== false;
           if (written) {
             if (!reply.assessment) throw new ProviderError('The model did not grade this answer. Try checking it again.');
             const { rows: [current] } = await db.query<{ state: Artifact['state'] }>(`
               SELECT state FROM artifacts WHERE id=$1 AND session_id=$2 AND user_id=$3 FOR UPDATE`, [written.id, session.id, user.id]);
             if (!current || current.state.done === true) throw new HttpError(409, 'This question already has feedback.');
-            const attempts = written.run && typeof current.state.attempts === 'number' ? current.state.attempts + 1 : 1;
-            const hinted = typeof current.state.hintCount === 'number' && current.state.hintCount > 0;
+            const attempts = typeof current.state.attempts === 'number' ? current.state.attempts + 1 : 1;
+            const hintCount = typeof current.state.hintCount === 'number' ? current.state.hintCount : 0;
             const correct = reply.assessment.score >= writtenQuizPassScore;
-            const done = correct || !written.run || attempts >= 3;
-            const usedSupport = hinted || attempts > 1;
-            if (done) masteryScore = quizMasteryScore(reply.assessment.score, usedSupport);
+            const done = correct || attempts >= written.maxAttempts;
+            const usedSupport = hintCount > 0 || attempts > 1;
+            const outcome = completedQuizOutcome(reply.assessment.score, usedSupport);
             const state = {
               done,
               correct,
@@ -356,7 +419,11 @@ conversationRoutes.post('/sessions/:id/messages',
               feedback: reply.text.slice(0, 2500),
               writtenAnswer: payload.content,
               draft: payload.content,
-              ...(written.run && done ? { quizOutcome: completedQuizOutcome(reply.assessment.score, usedSupport) } : {}),
+              ...((written.run || written.adaptive) && done ? { quizOutcome: outcome } : {}),
+              ...(written.adaptive ? { adaptiveFeedback: !correct ? {
+                misconception: reply.assessment.misconception,
+                missedCriterion: reply.assessment.missedCriterion,
+              } : null } : {}),
             };
             const { rows: [saved] } = await db.query<Artifact>(`
               UPDATE artifacts SET state=state || $4::jsonb, updated_at=now()
@@ -364,6 +431,14 @@ conversationRoutes.post('/sessions/:id/messages',
               RETURNING ${artifactFields}`, [written.id, session.id, user.id, JSON.stringify(state)]);
             if (!saved) throw new HttpError(409, 'This question already has feedback.');
             answeredQuiz = publicArtifact(saved);
+            if (done && useMemory) {
+              await recordAssessment(db, user.id, active.project_id, 'quiz', written.id, {
+                ...reply.assessment, score: quizMasteryScore(reply.assessment.score, usedSupport),
+              }, {
+                ...written.adaptive, purpose: written.adaptive?.purpose ?? 'practice',
+                outcome, hintCount, attempts, question: written.question,
+              });
+            }
           }
           const { rows: [userMessage] } = await db.query(
             `INSERT INTO messages(session_id,user_id,role,content) VALUES($1,$2,'user',$3) RETURNING ${messageFields}`,
@@ -377,9 +452,21 @@ conversationRoutes.post('/sessions/:id/messages',
           const artifacts: Artifact[] = [];
           let continuedQuiz: Artifact | undefined;
           for (const component of reply.components) {
-            const quizState = component.type === 'quiz'
-              ? { quizScope: { sourceMode, materialIds }, ...(quizRun ? { quizRun, quizTopic: quiz?.topic ?? component.title } : {}) }
-              : {};
+            let quizState = {};
+            if (component.type === 'quiz') {
+              const adaptive = teachingAction && {
+                purpose: purposeOf(teachingAction.kind),
+                conceptId: useMemory ? await resolveConcept(db, user.id, active.project_id,
+                  teachingAction.skill?.concept ?? component.concept ?? component.title, teachingAction.skill?.id) : undefined,
+                goal: teachingAction.goal,
+                verificationDueAt: teachingAction.verificationDueAt,
+              };
+              quizState = {
+                quizScope: { sourceMode, materialIds: adaptive && sourceMode === 'materials' ? materials.map(item => item.id) : materialIds },
+                ...(quizRun ? { quizRun, quizTopic: quiz?.topic ?? component.title } : {}),
+                ...(adaptive ? { adaptive } : {}),
+              };
+            }
             const { rows: [artifact] } = await db.query<Artifact>(
               `INSERT INTO artifacts(message_id,session_id,user_id,component,state) VALUES($1,$2,$3,$4,$5) RETURNING ${artifactFields}`,
               [assistantMessage.id, session.id, user.id, component, quizState],
@@ -392,9 +479,6 @@ conversationRoutes.post('/sessions/:id/messages',
               continuedQuiz = publicArtifact(linked);
             }
             artifacts.push(publicArtifact(artifact));
-          }
-          if (written && reply.intent === 'grade' && reply.assessment && masteryScore !== undefined && !session.temporary && user.settings.memoryEnabled !== false) {
-            await recordAssessment(db, user.id, active.project_id, 'quiz', written.id, { ...reply.assessment, score: masteryScore });
           }
           const title = payload.content.replace(/\s+/g, ' ').slice(0, 64);
           const { rows: [updated] } = await db.query<StudySession>(

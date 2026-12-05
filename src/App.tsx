@@ -19,13 +19,13 @@ import { artifactStatePatch, ArtifactStateQueue, saveArtifactState, type Artifac
 import { Composer } from './Composer'
 import { ReplyProgress, type ReplyPhase } from './ReplyProgress'
 import { Dialog } from './Dialog'
-import { ArtifactCard, LearningWorkspace, type WorkspaceAction, type WorkspaceArtifact } from './LearningWorkspace'
+import { adaptiveCheckPurpose, ArtifactCard, LearningWorkspace, type WorkspaceAction, type WorkspaceArtifact } from './LearningWorkspace'
 import { Library } from './Library'
 import { KnowledgeEvidence } from './KnowledgeEvidence'
 import { Preferences, type PreferencesTab } from './Preferences'
 import { AccountForm } from './AccountForm'
 import { ChatGPTApprovalDialog } from './ChatGPTApprovalDialog'
-import { dueCards, modeInfo, modeOrder, physicsExample, starters, tones } from './study'
+import { dueCards, dueRetentionChecks, modeInfo, modeOrder, physicsExample, retentionCheckDue, starters, tones } from './study'
 import { useMobileNavigation } from './useMobileNavigation'
 import { useMobileWorkspace } from './useMobileWorkspace'
 import { clearDraft, fingerprintRequest, forgetTurn, newRequestId, pendingTurns, readDraft, saveDraft, saveTurn, type ComposerDraft, type DraftEntry } from './retry-state'
@@ -39,12 +39,14 @@ type SessionActivity =
   | { type: 'quiz-answer'; artifactId: string; answer: string }
   | { type: 'flashcards'; message: Message }
 const toArtifact = (item: Artifact): WorkspaceArtifact => ({ id: item.id, data: item.component, state: item.state })
+const retentionPrompt = (concept: Knowledge) => `Check what I remember about ${concept.concept}.`
 
 function savedQuiz(detail: SessionDetail) {
-  if (detail.session.mode !== 'quiz') return undefined
-  const ids = new Set(detail.artifacts.filter(item => item.component.type === 'quiz').map(item => item.messageId))
+  const quizzes = detail.artifacts.filter(item => item.component.type === 'quiz' &&
+    (detail.session.mode === 'quiz' || detail.session.mode === 'adaptive' && adaptiveCheckPurpose(item.state)))
+  const ids = new Set(quizzes.map(item => item.messageId))
   const latest = detail.messages.findLast(item => ids.has(item.id))
-  return latest ? detail.artifacts.find(item => item.messageId === latest.id && item.component.type === 'quiz') : undefined
+  return latest && quizzes.find(item => item.messageId === latest.id)
 }
 
 function BrandMark({ size = 18 }: { size?: number }) {
@@ -100,6 +102,7 @@ export function App() {
   const [viewProjectId, setViewProjectId] = useState<string>()
   const [draftParentId, setDraftParentId] = useState<string>()
   const [temporaryDraft, setTemporaryDraft] = useState(false)
+  const [teachingReviewConceptId, setTeachingReviewConceptId] = useState<string>()
   const [session, setSession] = useState<SessionDetail>()
   const [mode, setMode] = useState<Mode>('adaptive')
   const [quizOptions, setQuizOptions] = useState<QuizOptions>(defaultQuizOptions)
@@ -177,6 +180,7 @@ export function App() {
   const sourceNeedsNewSession = archivedStudy || (view !== 'study' && Boolean(sourceSession?.archived))
   const provider = data?.providers.find(item => item.id === selection?.id)
   const concept = data?.knowledge.find(item => item.id === selectedConcept?.id) ?? selectedConcept
+  const retentionConcept = data?.knowledge.find(item => item.id === teachingReviewConceptId)
   const unavailableChatGPTModel = selection?.id === 'chatgpt' && !provider?.models.includes(selection.model)
   const providerReady = Boolean(provider && !unavailableChatGPTModel && (provider.acceptsUserKey && selection?.credentialSource !== 'instance'
     ? selection?.apiKey : provider.enabled))
@@ -187,7 +191,7 @@ export function App() {
   const planEffort = selection?.reasoningEffort && planEfforts?.includes(selection.reasoningEffort)
     ? selection.reasoningEffort
     : undefined
-  const dueCount = dueCards(data).length
+  const dueCount = dueCards(data).length + dueRetentionChecks(data).length
   const current = modeInfo[mode]
   const currentSessionId = session?.session.id
   const hasReasoning = Boolean(reasoningSummary.trim())
@@ -195,8 +199,8 @@ export function App() {
   const composerDraft = useMemo<ComposerDraft>(() => ({
     value, materialIds: linked.slice(0, 10).map(item => item.id), unuploadedFiles: files.length, mode, quizOptions, sourcesOnly, search, searchQuery,
     projectId, parentSessionId: currentSessionId ? undefined : draftParentId, temporary: !currentSessionId && temporaryDraft,
-    provider: publicProvider(selection),
-  }), [value, linked, files.length, mode, quizOptions, sourcesOnly, search, searchQuery, projectId, currentSessionId, draftParentId, temporaryDraft, selection])
+    teachingReviewConceptId, provider: publicProvider(selection),
+  }), [value, linked, files.length, mode, quizOptions, sourcesOnly, search, searchQuery, projectId, currentSessionId, draftParentId, temporaryDraft, teachingReviewConceptId, selection])
 
   useEffect(() => {
     if (draftAccountId && !loading) saveDraft(draftAccountId, currentSessionId, composerDraft, currentSessionId ? undefined : sessionCreation.current)
@@ -321,6 +325,7 @@ export function App() {
 
   function resetComposer() {
     setValue('')
+    setTeachingReviewConceptId(undefined)
     setQuizOptions(defaultQuizOptions)
     setFiles([])
     setLinked([])
@@ -339,6 +344,7 @@ export function App() {
     const attachmentIds = [...new Set([...draft.materialIds, ...(saved.pendingMaterialIds ?? [])])]
     const attachments = attachmentIds.flatMap(id => available.get(id) ?? [])
     setValue(draft.value)
+    setTeachingReviewConceptId(draft.teachingReviewConceptId)
     setLinked(attachments)
     setSourcesOnly(draft.sourcesOnly)
     setSearch(draft.search)
@@ -425,6 +431,20 @@ export function App() {
     putSessionInUrl()
   }
 
+  function startRetentionCheck(target: Knowledge) {
+    if (sending.current || !data?.settings.memoryEnabled || !retentionCheckDue(target)) return
+    newSession(target.projectId ?? undefined, 'adaptive')
+    setTeachingReviewConceptId(target.id)
+    setValue(retentionPrompt(target))
+    setModal(null)
+  }
+
+  function cancelRetentionCheck() {
+    setTeachingReviewConceptId(undefined)
+    if (retentionConcept && value === retentionPrompt(retentionConcept)) setValue('')
+    setIssue('')
+  }
+
   async function openSession(id: string) {
     if (sending.current) return false
     const request = ++loadingSession.current
@@ -469,6 +489,7 @@ export function App() {
 
   async function switchMode(next: Mode) {
     if (sending.current || mode === next) return
+    if (next !== 'adaptive' && teachingReviewConceptId) cancelRetentionCheck()
     setMode(next)
     if (!session || view !== 'study') return
     try {
@@ -530,6 +551,10 @@ export function App() {
     if (!content) return
     if (!activity && files.length + linked.length > 10) {
       setIssue('Choose up to ten study materials for this message.')
+      return
+    }
+    if (!activity && teachingReviewConceptId && !data.settings.memoryEnabled) {
+      setIssue('Enable learning memory in Settings to run this retention check.')
       return
     }
     if (!providerReady || !selection || !provider) {
@@ -602,6 +627,7 @@ export function App() {
       } : {
         content, mode, provider: requestProvider, search, searchQuery: search ? searchQuery : undefined, consent: permitted, materialIds, ...planConnection,
         sourceMode: sourcesOnly ? 'materials' : 'mixed',
+        ...(teachingReviewConceptId ? { teachingReviewConceptId } : {}),
         ...(mode === 'quiz' && (quizOptions.length !== null || quizOptions.questionType !== 'adaptive' || quizOptions.difficulty !== 'adaptive') ? { quizOptions } : {}),
       }
       const { consent: _permission, ...publicPayload } = payload
@@ -670,6 +696,7 @@ export function App() {
       if (!activity) {
         clearDraft(accountId, activeId, draftRevision)
         setValue('')
+        setTeachingReviewConceptId(undefined)
         setFiles([])
         setLinked([])
         setSearchQuery('')
@@ -1063,6 +1090,7 @@ export function App() {
     searchAvailable={Boolean(data?.searchAvailable)} onSearch={next => { setSearch(next); if (next) setSourcesOnly(false) }}
     searchQuery={searchQuery} onSearchQuery={setSearchQuery}
     quizOptions={mode === 'quiz' ? quizOptions : undefined} onQuizOptions={setQuizOptions}
+    retentionCheck={teachingReviewConceptId ? { concept: retentionConcept?.concept, cancel: cancelRetentionCheck } : undefined}
     consent={consent} onConsent={setConsent} sourcesOnly={sourcesOnly} onSourcesOnly={next => { setSourcesOnly(next); if (next) setSearch(false) }} />
 
   return (
@@ -1127,7 +1155,7 @@ export function App() {
             {view === 'project' && project && <button className="icon-button tiny" type="button" aria-label="Manage project" title="Manage project" onClick={() => showModal('manage-project')}><Ellipsis size={18} /></button>}
           </div>
           <div className="topbar-actions">
-            {view === 'study' && (!session || session.session.temporary) && <button type="button" disabled={busy || !!session}
+            {view === 'study' && (!session || session.session.temporary) && <button type="button" disabled={busy || !!session || !!teachingReviewConceptId}
               className={`button temporary-toggle ${(session?.session.temporary ?? temporaryDraft) ? 'selected' : ''}`} aria-pressed={session?.session.temporary ?? temporaryDraft}
               aria-label="Temporary study" title="Temporary study keeps session history and pauses learning memory" onClick={() => setTemporaryDraft(!temporaryDraft)}>
               <Clock3 size={16} /><span>Temporary</span>
@@ -1193,7 +1221,7 @@ export function App() {
               {issue && <div className="page-notice"><p className="notice error" role="alert">{issue}</p></div>}
               {data && <Library key={`${view}:${scopedProjectId}`} view={view} data={data} project={project}
                 openSession={id => void openSession(id)} openArtifact={openArtifact} openMaterial={item => void showMaterial(item)} openNote={showNote}
-                openKnowledge={item => { setSelectedConcept(item); showModal('knowledge') }}
+                openKnowledge={item => { setSelectedConcept(item); showModal('knowledge') }} checkRetention={startRetentionCheck}
                 openExample={openExample} upload={items => void addLibraryFiles(items)} importDeck={file => void importDeck(file)} />}
             </>}
           </div>
@@ -1250,6 +1278,7 @@ export function App() {
       </Dialog>}
       {modal === 'knowledge' && concept && <Dialog title={concept.concept} wide onClose={() => setModal(null)}>
         <KnowledgeEvidence key={concept.id} concept={concept} onChanged={async () => { await refresh() }} onRemoved={() => setModal(null)}
+          onRetentionCheck={data?.settings.memoryEnabled ? () => startRetentionCheck(concept) : undefined}
           onPractice={studyMode => {
             newSession(concept.projectId ?? undefined, studyMode)
             setValue(studyMode === 'flashcards' ? `Create flashcards to review ${concept.concept}.` : `Give me a multiple-choice quiz question about ${concept.concept}.`)

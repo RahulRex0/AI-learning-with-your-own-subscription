@@ -1,6 +1,6 @@
 # Tutor policy and evaluation
 
-The current tutor policy version is `2026-12-01.1`. Completed assistant messages record the policy version and the server-selected interaction intent. Older messages can have empty values.
+The current tutor policy version is `2026-12-05.1`. Completed assistant messages record the policy version and the server-selected interaction intent. Older messages can have empty values.
 
 | Intent | Operation |
 | --- | --- |
@@ -12,6 +12,12 @@ The current tutor policy version is `2026-12-01.1`. Completed assistant messages
 Selected quiz settings and quiz action IDs take precedence. Straightforward requests are interpreted by application rules. The written grading contract returns a rubric outcome, which the app maps to a score. Exact quantities in the same units, exact fill-in answers, and selected choice indexes can be graded directly. Assistance changes the mastery weight of a passing answer. A hint, skip, or reveal by itself adds no mastery evidence. An incorrect or partial answer contributes evidence when a question reaches its final graded state. Existing saved quiz indexes and outcomes remain usable.
 
 Tutor and grade responses require complete, schema-validated JSON. The parser supports one complete JSON code fence for prompt-guided adapters. A streaming text prefix is a preview and disappears when a failed turn ends. Results, conversations, and mastery update together after validation. Request IDs replay a committed turn without saving it twice. See [provider completion and format support](provider-output.md).
+
+## Adaptive progression
+
+Adaptive Study and continuous adaptive quizzes use server-selected actions. An initial check diagnoses one skill. After an assisted pass, a fresh question checks independent performance. After two unsuccessful attempts, the tutor can show a worked example and offer another question. An independent pass can lead to a question that applies the skill in a new situation.
+
+Two distinct independent passes, including a transfer question, mark a skill provisional and queue a check after seven days. An independent pass on a due check verifies the skill and schedules the next one after 30 days. A graded miss or assisted pass on a due check returns the skill to practice. Flashcard ratings update card schedules separately. Freshness checks screen repeated question text after normalization. Reviewers should also look for paraphrases, answer leakage, and whether an item genuinely requires applying the skill.
 
 ## Input and context
 
@@ -43,14 +49,20 @@ For a live local run, start the local runtime and use an installed model:
 ```sh
 OLLAMA_BASE_URL=http://127.0.0.1:11434/v1 \
   node --import tsx scripts/check-tutor-quality.ts --live \
-  --provider ollama --model qwen3:4b --prompt-version 2026-12-01.1 \
-  --fixtures 2026-12-01.1 --case worked --timeout-ms 90000 \
+  --provider ollama --model qwen3:4b --prompt-version 2026-12-05.1 \
+  --fixtures 2026-12-05.1 --case adaptive --timeout-ms 90000 \
   --max-output-tokens 2048 --concurrency 1 --format json --output quality-local.json
 ```
 
 Use a dedicated local daemon with cloud routing disabled for local runs. For external or potentially billed inference, both `--live` and `--allow-paid` are required. Built-in cloud adapters can read a learner-owned key from the environment using `--api-key-env NAME`. Instance access uses the normal PostgreSQL-backed grant and quota checks. An existing local ChatGPT plan connection uses its OAuth account and approved connection with `--account-id` and `--connection-id`. These options take internal UUIDs, and plan execution can use the subscriber's credits. For ChatGPT plan requests, `--max-output-tokens` sets the context reserve. The plan service controls the upstream limit.
 
 The report includes provider and model, prompt and fixture versions, execution settings, and separate passed, failed, skipped, and errored counts. It includes elapsed time when a case runs and token counts when the adapter supplies them. Pattern checks only verify the stated observable condition, such as whether an expected number appears. Subjective quality remains pending human review against each fixture's rubric. The script runs no model judge. CI uses the mocked tests and makes no live evaluation calls.
+
+The PostgreSQL workspace test replays the full sequence from a diagnostic miss through supported practice, independent practice, transfer, and a later retention check. It checks that direct explanations are available and retries cannot save an answer twice.
+
+## Comparing learner outcomes
+
+For a pilot, assign learners to the previous or current policy using the same model, source material, and study time. Use a short pretest to establish starting skill. One week after practice, give both groups the same held-out tasks without hints or tutor access. Have reviewers score the tasks with a fixed rubric and without seeing which tutor the learner used. Report performance on new applications as the primary outcome, with recall, completion, time on task, and inference usage alongside it.
 
 ## Diagnostics
 

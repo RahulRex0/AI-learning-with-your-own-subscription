@@ -81,7 +81,7 @@ const upstream = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     const { messages } = JSON.parse(body);
-    const { learnerRequest, operation, quizTopic, recentQuizQuestions } = JSON.parse(messages.at(-1).content);
+    const { learnerRequest, operation, quizTopic, recentQuizQuestions, teachingAction, quizSubmission } = JSON.parse(messages.at(-1).content);
     const previous = messages.map(message => message.content).join(' ');
     if (learnerRequest.startsWith('Retry browser fixture') && !failedRequests.has(learnerRequest)) {
       failedRequests.add(learnerRequest);
@@ -100,10 +100,20 @@ const upstream = createServer(async (request, response) => {
           { title: 'Summarize the source', description: 'Summarize the fixture source.' },
         ],
       }] };
-    } else if (learnerRequest === 'Teach me Python list basics') {
+    } else if (learnerRequest === 'Explain Python list basics') {
       reply = { ...reply, text: 'Python lists are ordered and mutable. Would you like me to make four flashcards?' };
     } else if (operation === 'Make the flashcards previously offered for the current lesson.' || learnerRequest.startsWith('Create the flashcards')) {
       reply = { text: 'Here are your four flashcards.', activity: 'reviewing', components: [{ type: 'flashcards', title: 'Python list flashcards', cards }] };
+    } else if (quizSubmission?.concept === 'Binary search') {
+      reply = { text: 'That describes how each lookup reduces the possible positions.', activity: 'assessing', components: [], assessment: { outcome: 'correct' } };
+    } else if (learnerRequest === 'Teach me binary search' || teachingAction?.concept === 'Binary search') {
+      const transfer = teachingAction?.kind === 'transfer';
+      reply = { text: 'Try this question about binary search.', activity: 'assessing', components: [{
+        type: 'quiz', title: 'Binary search activity', concept: 'Binary search', options: [],
+        question: transfer ? 'How would you use binary search to find an unused seat number?' : 'What happens to the search range at each step?',
+        explanation: transfer ? 'Keep the half that can contain the first unused number, then repeat.' : 'The remaining search range is halved.',
+        hints: ['Think about what the comparison tells you.'],
+      }] };
     } else if (learnerRequest.startsWith('Create a beginner quiz') || typeof quizTopic === 'string') {
       const used = JSON.stringify(recentQuizQuestions ?? '') + previous;
       const question = questions.find(item => !used.includes(item.question));

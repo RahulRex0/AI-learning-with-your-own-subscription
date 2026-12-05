@@ -151,6 +151,7 @@ export const assessmentSchema = z.object({
   concept: title,
   score: z.number().min(0).max(100),
   misconception: brief.optional(),
+  missedCriterion: brief.optional(),
 });
 export type Assessment = z.infer<typeof assessmentSchema>;
 

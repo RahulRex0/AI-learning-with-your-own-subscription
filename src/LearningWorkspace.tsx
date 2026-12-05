@@ -12,6 +12,7 @@ import type { Component } from '../shared/protocol'
 import { quizRunSchema, type QuizSummary } from '../shared/quiz'
 import { ArtifactEditor } from './ArtifactEditor'
 import type { ArtifactStateMutation } from './artifact-state'
+import { teachingCheckLabels, type TeachingCheckPurpose } from './study'
 import './workspace.css'
 
 type ComponentType = Component['type']
@@ -92,6 +93,11 @@ function recordValue(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
+export function adaptiveCheckPurpose(state?: Record<string, unknown>): TeachingCheckPurpose | undefined {
+  const { purpose } = recordValue(state?.adaptive)
+  if (typeof purpose === 'string' && Object.hasOwn(teachingCheckLabels, purpose)) return purpose as TeachingCheckPurpose
+}
+
 function download(filename: string, contents: string, type = 'text/plain;charset=utf-8') {
   const url = URL.createObjectURL(new Blob([contents], { type }))
   const link = document.createElement('a')
@@ -104,10 +110,11 @@ function download(filename: string, contents: string, type = 'text/plain;charset
 export function ArtifactCard({ artifact, onOpen }: { artifact: WorkspaceArtifact; onOpen: () => void }) {
   const { data } = artifact
   const Icon = artifactIcons[data.type]
+  const purpose = data.type === 'quiz' ? adaptiveCheckPurpose(artifact.state) : undefined
   const details = data.type === 'flashcards' ? `${data.cards.length} cards`
     : data.type === 'roadmap' ? `${data.steps.length} milestones`
     : data.type === 'sources' ? `${data.sources.length} sources`
-    : artifactLabels[data.type]
+    : purpose ? teachingCheckLabels[purpose] : artifactLabels[data.type]
 
   return (
     <button type="button" className="lw-artifact-card" onClick={onOpen}>
@@ -127,12 +134,13 @@ export function LearningWorkspace({
   const editLabel = data.type === 'flashcards' ? 'Edit deck' : 'Edit roadmap'
   const Icon = artifactIcons[data.type]
   const ExpandIcon = expanded ? Minimize2 : Maximize2
+  const purpose = data.type === 'quiz' ? adaptiveCheckPurpose(state) : undefined
 
   return (
     <section className={`lw-panel ${className}`} aria-label={artifactLabels[data.type]}>
       <header className="lw-header">
         <span className="lw-artifact-icon"><Icon size={18} /></span>
-        <div><span className="lw-eyebrow">{artifactLabels[data.type]}</span><h2>{data.title}</h2></div>
+        <div><span className="lw-eyebrow">{purpose ? teachingCheckLabels[purpose] : artifactLabels[data.type]}</span><h2>{data.title}</h2></div>
         <div className="lw-header-actions">
           {editable && onEdit && (
             <button type="button" className="lw-icon-button" aria-label={editLabel} title={editLabel}
@@ -161,7 +169,7 @@ export function LearningWorkspace({
         {editing && editable && onEdit && <ArtifactEditor data={data} revision={artifactRevision(state)} onSave={onEdit} onClose={() => setEditing(false)} />}
         {!editing && data.type === 'flashcards' && <Deck data={data} state={state} initialDueOnly={initialDueOnly} onPatch={onPatch} onAction={onAction} />}
         {!editing && data.type === 'roadmap' && <Roadmap data={data} state={state} onPatch={onPatch} onAction={onAction} />}
-        {data.type === 'quiz' && <Quiz data={data} state={state} onPatch={onPatch} onAction={onAction}
+        {data.type === 'quiz' && <Quiz data={data} state={state} onPatch={onPatch} onAction={onAction} purpose={purpose}
           loadSummary={onQuizSummary ? () => onQuizSummary(artifact.id) : undefined} />}
         {data.type === 'simulation' && <Simulation data={data} state={state} onPatch={onPatch} onAction={onAction} />}
         {data.type === 'graph' && <Graph data={data} state={state} onPatch={onPatch} />}
@@ -352,7 +360,7 @@ function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>
   )
 }
 
-function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<'quiz'> & { loadSummary?: () => Promise<QuizSummary> }) {
+function Quiz({ data, state, onPatch, onAction, purpose, loadSummary }: InteractiveProps<'quiz'> & { purpose?: TeachingCheckPurpose; loadSummary?: () => Promise<QuizSummary> }) {
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
   const [editedDraft, setEditedDraft] = useState<string>()
@@ -407,6 +415,7 @@ function Quiz({ data, state, onPatch, onAction, loadSummary }: InteractiveProps<
   return (
     <>
       {run && <p className="lw-caption lw-quiz-progress">Question {run.number}{run.options.length ? ` of ${run.options.length}` : ''}</p>}
+      {purpose === 'delayed' && !finished && <p className="lw-caption">Answer independently on your first attempt to verify retention.</p>}
       <p className="lw-quiz-question" id={questionId}>{data.question}</p>
       <form onSubmit={event => { event.preventDefault(); void interact('answer') }}>
         {hasOptions ? (

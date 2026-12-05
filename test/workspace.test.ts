@@ -76,6 +76,18 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     { concept: 'Constant velocity', question: 'What happens to acceleration at a constant velocity?' },
     { concept: 'Braking', question: 'Which direction does acceleration point while braking?' },
   ];
+  const teachingConcept = 'Shortest paths in unweighted graphs';
+  const teachingQuestions: Record<string, string> = {
+    diagnose: 'Why might depth-first search reach its destination along a longer route?',
+    hint: 'Every elevator ride connects two floors. How would you minimize the number of rides?',
+    worked_example: 'Two corridors lead to an exit in one and three moves. How should the search visit the rooms?',
+    independent_practice: 'In a graph of directly connected towns, how can you minimize the number of roads traveled?',
+    transfer: 'Every move on a board costs one turn. How would you find the fewest turns to reach the target?',
+    delayed: 'Each bus transfer has the same cost. What algorithm would minimize transfers and why?',
+  };
+  const repeatRetention = 'A robot crosses links of equal length. How should it find the fewest crossings to a charging station?';
+  const teachingRubric = 'Use a FIFO queue to explore vertices in increasing distance from the source.';
+  const teachingSourceQuote = 'Breadth-first search finds shortest paths when all edges have equal cost.';
   let configuredIndex = 0;
   // This upstream is a test fixture for transport and persistence, never a tutor implementation.
   const upstream = await serve(async (request, response) => {
@@ -93,7 +105,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     for await (const part of request) body += part;
     upstreamRequests.push({ url: request.url ?? '', body });
     const { messages } = JSON.parse(body);
-    const { learnerRequest, operation, quizTopic, quizSubmission, studyExcerpts } = JSON.parse(messages.at(-1).content);
+    const { learnerRequest, operation, quizTopic, quizSubmission, studyExcerpts, teachingAction, recentQuizQuestions } = JSON.parse(messages.at(-1).content);
     const continuing = typeof quizTopic === 'string';
     if (learnerRequest.startsWith('Hold this fixture:')) {
       await new Promise<void>(resolve => { heldRequests.set(learnerRequest, resolve); });
@@ -129,7 +141,34 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const written = learnerRequest.startsWith('Create one open-ended quiz question');
     const nextWritten = continuing && operation.includes('Ask for a short written answer.');
     const grading = Boolean(quizSubmission);
-    const reply = JSON.stringify(grading ? {
+    const missedShortestPath = quizSubmission?.adaptive && quizSubmission.answer.startsWith('Use a stack');
+    const reply = JSON.stringify(quizSubmission?.adaptive ? {
+      text: teachingRubric,
+      activity: missedShortestPath ? 'correcting' : 'assessing',
+      components: [],
+      assessment: missedShortestPath ? {
+        outcome: 'incorrect',
+        misconception: 'The first path found by a depth-first search may be longer.',
+        missedCriterion: 'Account for the order in which nodes are first visited.',
+        targetedHint: 'Compare the lengths of the routes before deciding which order to explore.',
+      } : { outcome: 'correct' },
+    } : teachingAction ? {
+      text: teachingAction.kind === 'worked_example'
+        ? 'Consider a room with a direct exit and a hallway that reaches the same exit after two doors. Count the doors along each route first.'
+        : 'Try a fresh problem.',
+      activity: 'practicing',
+      ...(studyExcerpts?.[0]?.excerpt.includes(teachingSourceQuote) &&
+        { materialEvidence: [{ id: studyExcerpts[0].id, quote: teachingSourceQuote }] }),
+      components: [{
+        type: 'quiz', title: 'Graph paths', concept: teachingConcept,
+        question: teachingAction.kind === 'delayed' && recentQuizQuestions.includes(teachingQuestions.delayed)
+          ? repeatRetention : teachingQuestions[teachingAction.kind],
+        options: [],
+        explanation: teachingRubric, hints: ['Think about how many moves each visited room is from the start.'],
+      }],
+    } : learnerRequest === 'Explain what an unweighted edge means.' ? {
+      text: 'Every edge counts as one step.', activity: 'learning', components: [],
+    } : grading ? {
       text: 'Correct. Acceleration is the change in velocity over time.',
       activity: 'assessing',
       components: [],
@@ -588,6 +627,99 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const temporaryAnswer = await learner.json('/artifacts/' + temporaryQuiz.id + '/quiz', 200, 'POST', { action: 'answer', answer: 1 });
     assert.equal(temporaryAnswer.artifact.state.correct, true);
     assert.equal((await learner.json('/export')).evidence.length, beforeTemporary);
+
+    // Replay a guided lesson through the existing quiz and turn endpoints.
+    const guided = client();
+    await guided.json('/auth/guest', 201, 'POST', {});
+    const guidedProject = await guided.json('/projects', 201, 'POST', { title: 'Graph search' });
+    const guidedSession = await guided.json('/sessions', 201, 'POST', { mode: 'adaptive', projectId: guidedProject.id });
+    const graphNotes = await guided.json('/materials', 201, 'POST', {
+      name: 'Graph search notes.txt', mimeType: 'text/plain', content: teachingSourceQuote, sessionId: guidedSession.id,
+    });
+    const guidedPath = '/sessions/' + guidedSession.id + '/messages';
+    async function guidedTurn(path: string, body: object, action?: string) {
+      const response = await guided.request(path, 'POST', { provider, ...body });
+      assert.equal(response.status, 200);
+      const lines = (await response.text()).trim().split('\n');
+      const event = JSON.parse(lines.at(-1)!);
+      assert.equal(event.type, 'done', JSON.stringify(event));
+      const envelope = JSON.parse(JSON.parse(upstreamRequests.at(-1)!.body).messages.at(-1).content);
+      assert.equal(envelope.teachingAction?.kind, action);
+      return { event, envelope };
+    }
+    const { event: diagnostic } = await guidedTurn(guidedPath, {
+      content: 'Teach me to find shortest paths in unweighted graphs.', sourceMode: 'materials',
+    }, 'diagnose');
+    const diagnosticItem = diagnostic.artifacts[0];
+    const skillId = diagnosticItem.state.adaptive.conceptId;
+    assert.ok(skillId);
+    assert.equal(diagnosticItem.state.adaptive.purpose, 'diagnostic');
+    assert.equal(diagnosticItem.component.explanation, undefined);
+    const wrongAnswer = { answerQuizId: diagnosticItem.id, content: 'Use a stack and return the first path.' };
+    const { event: firstMiss } = await guidedTurn(guidedPath, wrongAnswer);
+    assert.match(firstMiss.assistantMessage.content, /Compare the lengths/);
+    assert.doesNotMatch(JSON.stringify(firstMiss), /FIFO queue|adaptiveFeedback/);
+    assert.equal(firstMiss.answeredQuiz.state.done, false);
+    const { event: secondMiss } = await guidedTurn(guidedPath, wrongAnswer);
+    assert.equal(secondMiss.answeredQuiz.state.done, true);
+    assert.equal(secondMiss.answeredQuiz.state.quizOutcome, 'incorrect');
+    const { event: worked, envelope: workedContext } = await guidedTurn(guidedPath, { content: 'Next question', continueQuizId: diagnosticItem.id }, 'worked_example');
+    assert.match(workedContext.teachingAction.missedCriterion, /order/);
+    assert.match(worked.assistantMessage.content, /Count the doors/);
+    const practice = worked.artifacts[0];
+    assert.equal(practice.state.adaptive.conceptId, skillId);
+    assert.equal(practice.state.adaptive.purpose, 'practice');
+    await guided.json('/artifacts/' + practice.id + '/quiz', 200, 'POST', { action: 'hint' });
+    const correctAnswer = 'Use breadth-first search and expand one distance layer at a time.';
+    const { event: supported } = await guidedTurn(guidedPath, { answerQuizId: practice.id, content: correctAnswer });
+    assert.equal(supported.answeredQuiz.state.quizOutcome, 'supported');
+    const { event: independent } = await guidedTurn(guidedPath, { content: 'Next question', continueQuizId: practice.id }, 'independent_practice');
+    const independentItem = independent.artifacts[0];
+    const { event: explanation } = await guidedTurn(guidedPath, { content: 'Explain what an unweighted edge means.' });
+    assert.equal(explanation.artifacts.length, 0);
+    const gradeRequest = { requestId: randomUUID(), answerQuizId: independentItem.id, content: correctAnswer };
+    const { event: unaided } = await guidedTurn(guidedPath, gradeRequest);
+    assert.equal(unaided.answeredQuiz.state.quizOutcome, 'independent');
+    assert.deepEqual((await guidedTurn(guidedPath, gradeRequest)).event, unaided);
+    const { event: transfer } = await guidedTurn(guidedPath, { content: 'Next question', continueQuizId: independentItem.id }, 'transfer');
+    const transferItem = transfer.artifacts[0];
+    assert.equal(transferItem.state.adaptive.conceptId, skillId);
+    assert.equal(transferItem.state.adaptive.purpose, 'transfer');
+    await guidedTurn(guidedPath, { answerQuizId: transferItem.id, content: correctAnswer });
+    const strength = await guided.json('/knowledge/' + skillId + '/evidence');
+    assert.equal(strength.knowledge.masteryStatus, 'provisional');
+    assert.ok(Date.parse(strength.knowledge.verificationDueAt) > Date.now());
+    assert.deepEqual(strength.evidence.map((item: { outcome: string }) => item.outcome).sort(),
+      ['incorrect', 'independent', 'independent', 'supported']);
+    const review = { content: 'Check my retention of graph search.', teachingReviewConceptId: skillId };
+    await guided.json(guidedPath, 409, 'POST', { provider, ...review });
+    await admin.query(`UPDATE ${schema}.concepts SET verification_due_at=now() - interval '1 minute' WHERE id=$1`, [skillId]);
+    const reviewSession = await guided.json('/sessions', 201, 'POST', { mode: 'adaptive', projectId: guidedProject.id });
+    const reviewPath = '/sessions/' + reviewSession.id + '/messages';
+    const { event: delayed, envelope: delayedContext } = await guidedTurn(reviewPath, review, 'delayed');
+    assert.ok(delayedContext.recentQuizQuestions.includes(teachingQuestions.transfer));
+    assert.deepEqual(delayed.artifacts[0].state.quizScope, { sourceMode: 'materials', materialIds: [graphNotes.id] });
+    assert.equal(delayedContext.studyExcerpts[0].excerpt, teachingSourceQuote);
+    const delayedItem = delayed.artifacts[0];
+    assert.equal(delayedItem.state.adaptive.purpose, 'delayed');
+    await guidedTurn(reviewPath, { answerQuizId: delayedItem.id, content: correctAnswer });
+    assert.equal((await guided.json('/knowledge/' + skillId + '/evidence')).knowledge.masteryStatus, 'verified');
+
+    const defaultQuiz = await guided.json('/sessions', 201, 'POST', { mode: 'quiz' });
+    const { event: adaptivePractice } = await guidedTurn('/sessions/' + defaultQuiz.id + '/messages',
+      { content: 'Quiz me on graph search.' }, 'diagnose');
+    assert.equal(adaptivePractice.artifacts[0].state.adaptive.purpose, 'diagnostic');
+
+    await admin.query(`UPDATE ${schema}.concepts SET verification_due_at=now() - interval '1 minute' WHERE id=$1`, [skillId]);
+    const { event: laterCheck } = await guidedTurn(reviewPath, review, 'delayed');
+    assert.equal(laterCheck.artifacts[0].component.question, repeatRetention);
+    const { event: lapse } = await guidedTurn(reviewPath, { ...wrongAnswer, answerQuizId: laterCheck.artifacts[0].id });
+    assert.equal(lapse.answeredQuiz.state.done, true);
+    const reopened = (await guided.json('/knowledge/' + skillId + '/evidence')).knowledge;
+    assert.equal(reopened.masteryStatus, 'practicing');
+    assert.equal(reopened.verificationDueAt, null);
+    const { event: afterLapse } = await guidedTurn(reviewPath, { content: 'Next question', continueQuizId: laterCheck.artifacts[0].id }, 'hint');
+    assert.equal(afterLapse.artifacts[0].state.adaptive.purpose, 'practice');
 
     const retryLearner = client();
     await retryLearner.json('/auth/guest', 201, 'POST', {});

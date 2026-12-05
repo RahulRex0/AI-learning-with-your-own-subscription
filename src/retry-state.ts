@@ -6,6 +6,7 @@ const draftSchema = z.object({
   value: z.string().max(learnerMessageLimit), materialIds: z.array(z.string()).max(10), unuploadedFiles: z.number().int().min(0).max(4),
   mode: modeSchema, quizOptions: quizOptionsSchema, sourcesOnly: z.boolean(), search: z.boolean(), searchQuery: z.string().max(400),
   projectId: z.string().optional(), parentSessionId: z.string().optional(), temporary: z.boolean(),
+  teachingReviewConceptId: z.uuid().optional(),
   provider: z.object({
     id: providerIdSchema, model: z.string(), reasoningEffort: z.enum(reasoningEfforts).optional(),
     credentialSource: credentialSourceSchema.optional(),
@@ -60,7 +61,7 @@ export function saveDraft(accountId: string, sessionId: string | undefined, draf
   const previous = readDraft(accountId, sessionId)
   const provisionalId = clientSessionId ?? previous?.clientSessionId
   const pending = pendingMaterialIds ?? previous?.pendingMaterialIds
-  if (!draft.value && !draft.materialIds.length && !draft.unuploadedFiles && !provisionalId && !pending?.length) {
+  if (!draft.value && !draft.materialIds.length && !draft.unuploadedFiles && !draft.teachingReviewConceptId && !provisionalId && !pending?.length) {
     write(key)
     return undefined
   }
