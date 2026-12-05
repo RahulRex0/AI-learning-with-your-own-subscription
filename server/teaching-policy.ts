@@ -83,7 +83,8 @@ export function startsAdaptiveQuiz(content: string) {
 }
 
 export function startsGuidedStudy(content: string) {
-  const request = content.trim();
-  if (/\b(?:flashcards?|quiz me|test me|roadmap|study plan|worked example|step.by.step solution)\b|\.(?:pdf|txt|md|docx?|pptx?|epub)(?:[.?!\s]|$)/iu.test(request)) return false;
+  const request = content.trim().split(/\r?\n\s*\r?\n/u, 1)[0];
+  if (/\b(?:flashcards?|quiz me|test me|roadmap|study plan|worked (?:example|solution)|step.by.step solution|walk me through|show (?:me )?(?:the |your )?(?:calculation|derivation))\b|\.(?:pdf|txt|md|docx?|pptx?|epub)(?:[.?!\s]|$)/iu.test(request)) return false;
+  if (/^(?:please\s+)?review\s+(?:my|this|the following)\s+(?:answer|solution|reasoning|code|draft|work)\b/iu.test(request)) return false;
   return /^(?:please\s+)?(?:(?:i (?:want|need|would like) to|help me|let me|let's)\s+)?(?:learn|study|master|prepare for|revise|review)\s+|^(?:please\s+)?(?:teach|tutor)\s+me\s+(?:(?:how|about|to)\s+)?\S/iu.test(request);
 }

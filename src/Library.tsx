@@ -2,7 +2,7 @@ import { ArrowUpRight, BookOpen, CalendarClock, Clock3, FileText, Layers, LineCh
 import { useEffect, useState } from 'react'
 import { studyFileAccept } from '../shared/uploads'
 import { api, type Artifact, type Knowledge, type Material, type Note, type Project, type Session, type Workspace } from './api'
-import { dueCards, dueRetentionChecks, formatDate, masteryStatusLabels, modeInfo } from './study'
+import { dueCards, formatDate, masteryStatusLabels, modeInfo } from './study'
 
 interface Props {
   view: 'library' | 'reviews' | 'history' | 'project'
@@ -13,13 +13,14 @@ interface Props {
   openMaterial: (material: Material) => void
   openNote: (note?: Note) => void
   openKnowledge: (concept: Knowledge) => void
+  dueRetention: Knowledge[]
   checkRetention: (concept: Knowledge) => void
   openExample: () => void
   upload: (files: File[]) => void
   importDeck: (file: File) => void
 }
 
-export function Library({ view, data, project, openSession, openArtifact, openMaterial, openNote, openKnowledge, checkRetention, openExample, upload, importDeck }: Props) {
+export function Library({ view, data, project, openSession, openArtifact, openMaterial, openNote, openKnowledge, dueRetention, checkRetention, openExample, upload, importDeck }: Props) {
   const [query, setQuery] = useState('')
   const [includeArchived, setIncludeArchived] = useState(false)
   const [searchResult, setSearchResult] = useState<{ term: string; sessions: Session[] }>()
@@ -48,7 +49,6 @@ export function Library({ view, data, project, openSession, openArtifact, openMa
   const scopedSessionIds = new Set(data.sessions.filter(inScope).map(session => session.id))
   const decks = data.artifacts.filter(artifact => (view !== 'project' || scopedSessionIds.has(artifact.sessionId)) && ['flashcards', 'roadmap'].includes(artifact.component.type) && matches(artifact.component.title))
   const due = dueCards(data)
-  const dueRetention = view === 'reviews' ? dueRetentionChecks(data) : []
   const title = { library: 'Study library', reviews: 'Revision queue', history: 'Session history', project: project?.title ?? 'Project' }[view]
   const summary = { library: 'Find the study materials, decks, roadmaps, and notes you have saved.', reviews: 'Review due cards, check retention, and revisit concepts that need practice.', history: 'Search and resume your previous study sessions.', project: 'Keep related sessions and study materials in one place.' }[view]
 

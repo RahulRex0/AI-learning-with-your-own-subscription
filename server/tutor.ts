@@ -89,12 +89,20 @@ const teachingMoves = {
 
 const practiceControl = /^(?:skip(?: this question)?|next|pass|(?:give me a |another )?hint|(?:show me |reveal )the answer|reveal answer)[.!?\s]*$/iu;
 
+export function isPracticeControl(message: string): boolean {
+  return practiceControl.test(message.trim());
+}
+
+function isWorkedExampleRequest(message: string): boolean {
+  return /\b(?:worked (?:example|solution)|calculate|compute|work out|walk me through|show (?:me )?(?:the |your )?(?:calculation|derivation))\b/iu.test(message);
+}
+
 export function selectIntent(input: TutorInput): InteractionIntent {
   if (input.answerQuiz) return 'grade';
   if (input.continueQuiz || input.quizOptions || input.teachingAction) return 'practice';
   const message = input.messages.at(-1)?.content ?? '';
-  if (/\b(?:worked (?:example|solution)|calculate|compute|work out|walk me through|show (?:me )?(?:the |your )?(?:calculation|derivation))\b/iu.test(message)) return 'worked_example';
-  if (practiceControl.test(message.trim()) || /\b(?:quiz me|test me|practice (?:question|problem)|(?:ask|give) me (?:a|one) question)\b/iu.test(message)
+  if (isWorkedExampleRequest(message)) return 'worked_example';
+  if (isPracticeControl(message) || /\b(?:quiz me|test me|practice (?:question|problem)|(?:ask|give) me (?:a|one) question)\b/iu.test(message)
     || input.mode === 'quiz' && !/^\s*(?:explain|what (?:is|are)|why|how (?:does|do|is))\b/iu.test(message)) return 'practice';
   return 'explain';
 }
@@ -342,7 +350,12 @@ function repairEscapedMath(text: string): string {
 
 function choiceIsMentioned(text: string, choice: string, foldCase = false) {
   const escaped = normalizeChoice(choice).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  return !!escaped && new RegExp(`(?<![\\p{L}\\p{N}+#−-])${escaped}(?![\\p{L}\\p{N}+#−-])`, foldCase ? 'iu' : 'u').test(text.normalize('NFC'));
+  return !!escaped && new RegExp(`(?<![\\p{L}\\p{N}+#−-]|\\d[.,])${escaped}(?![\\p{L}\\p{N}+#−-]|[.,]\\d)`, foldCase ? 'iu' : 'u').test(text.normalize('NFC'));
+}
+
+function distinctChoiceIgnoringCase(choices: string[], answer: string): boolean {
+  const key = normalizeChoice(answer).toLowerCase();
+  return choices.filter(choice => normalizeChoice(choice).toLowerCase() === key).length === 1;
 }
 
 export function parseTutorReply(raw: string, options: {
@@ -383,7 +396,7 @@ export function parseTutorReply(raw: string, options: {
     let component: Component;
     if ('beforeBlank' in value) {
       const { beforeBlank, missingWords, ...quiz } = value;
-      if (choiceIsMentioned(beforeBlank, missingWords)) throw invalidReply();
+      if (choiceIsMentioned(beforeBlank, missingWords, true)) throw invalidReply();
       component = { ...quiz, question: beforeBlank.replace(/[.!?]+$/u, '') + ' ____.', explanation: missingWords };
     } else {
       component = value;
@@ -392,8 +405,7 @@ export function parseTutorReply(raw: string, options: {
       if (quizIncluded || !validQuizChoices(component)) throw invalidReply('The model returned an invalid quiz question. Try again.');
       if (component.correctIndex !== undefined) {
         const answer = component.options[component.correctIndex];
-        const key = normalizeChoice(answer).toLowerCase();
-        const foldCase = component.options.filter(choice => normalizeChoice(choice).toLowerCase() === key).length === 1;
+        const foldCase = distinctChoiceIgnoringCase(component.options, answer);
         if (component.hint && choiceIsMentioned(component.hint, answer, foldCase)) delete component.hint;
         if (component.hints) component.hints = component.hints.filter(hint => !choiceIsMentioned(hint, answer, foldCase));
       }
@@ -536,16 +548,29 @@ function recentQuestions(input: TutorInput): string[] {
   ];
 }
 
-function mentionsAnswer(text: string, expected: string): boolean {
-  const visible = ` ${normalizeQuestion(text)} `;
+function normalizeAnswerText(text: string): string {
+  return text.normalize('NFKC').replaceAll('−', '-').replace(/(?<![\p{L}\p{N}])\+(?=\d|\.\d)/gu, '').replace(/\s+/gu, ' ').trim();
+}
+
+function mentionsAnswer(text: string, expected: string, foldCase = true): boolean {
+  const visible = normalizeAnswerText(text);
+  const visibleWords = ` ${normalizeQuestion(visible)} `;
   return [expected, ...expected.split(/[.!?;](?=\s|$)|\n/u)].some(part => {
-    const answer = normalizeQuestion(part.replace(/^\s*(?:expected answer|model answer|answer|solution)\s*:\s*/iu, ''));
-    return answer && visible.includes(` ${answer} `);
+    const answer = normalizeAnswerText(part.replace(/^\s*(?:[-*]\s+)?\**(?:expected answer|model answer|answer|solution)\**\s*:\s*\**\s*/iu, ''));
+    // A key may give a concise answer followed by a parenthetical note for the grader.
+    const withoutAnnotation = /^(.+?)\s+\([^)]*\)$/u.exec(answer)?.[1];
+    return [answer, withoutAnnotation].some(candidate => {
+      if (!candidate) return false;
+      if (choiceIsMentioned(visible, candidate, foldCase)) return true;
+      if (!foldCase || /[\d+#=$^<>\\/%·×÷°-]/u.test(candidate)) return false;
+      const words = normalizeQuestion(candidate);
+      return !!words && visibleWords.includes(` ${words} `);
+    });
   });
 }
 
-function safeSupport(text: string | undefined, expected: string | undefined, workedExample = false): string | undefined {
-  if (!text || !expected || /<[^>]+>|\[[^\]]*\]\(|https?:\/\//iu.test(text) || mentionsAnswer(text, expected)) return undefined;
+function safeSupport(text: string | undefined, expected: string | undefined, { workedExample = false, foldCase = true } = {}): string | undefined {
+  if (!text || !expected || /<\/?[a-z][\w:-]*(?:\s[^<>]*)?\/?>|\[[^\]]*\]\(|https?:\/\//iu.test(text) || mentionsAnswer(text, expected, foldCase)) return undefined;
   if (!workedExample && /\b(?:(?:the |correct |final )?answer|the solution)\s*(?:is\b|would be\b|[:=])/iu.test(text)) return undefined;
   return repairEscapedMath(text);
 }
@@ -696,7 +721,7 @@ async function tutorReply(input: TutorInput, intent: InteractionIntent, trace: T
     return objectiveReply;
   }
   const latest = latestMessage.content;
-  const control = !teachingAction && !grading && !quiz && !configured && practiceControl.test(latest.trim());
+  const control = !teachingAction && !grading && !quiz && !configured && isPracticeControl(latest);
   if (control && input.mode === 'quiz') {
     const reply = 'Use the controls on the active question to get a hint, reveal the answer, skip, or advance.';
     trace.completion = 'deterministic';
@@ -890,12 +915,13 @@ async function tutorReply(input: TutorInput, intent: InteractionIntent, trace: T
         reply.activity = move.activity;
         if (teachingAction.skill) question.concept = teachingAction.skill.concept;
         const expected = question.correctIndex === undefined ? question.explanation : question.options[question.correctIndex];
-        if (expected && mentionsAnswer(question.title, expected)) question.title = 'Skill check';
-        if (question.hint) question.hint = safeSupport(question.hint, expected);
-        if (question.hints) question.hints = question.hints.map(hint => safeSupport(hint, expected)).filter((hint) => hint !== undefined);
+        const foldCase = question.correctIndex === undefined || distinctChoiceIgnoringCase(question.options, question.options[question.correctIndex]);
+        if (expected && mentionsAnswer(question.title, expected, foldCase)) question.title = 'Skill check';
+        if (question.hint) question.hint = safeSupport(question.hint, expected, { foldCase });
+        if (question.hints) question.hints = question.hints.map(hint => safeSupport(hint, expected, { foldCase })).filter((hint) => hint !== undefined);
         const workedExample = teachingAction.kind === 'worked_example';
         if ((workedExample || teachingAction.kind === 'hint') && modelText.length <= 1_500) {
-          reply.text = safeSupport(modelText, expected, workedExample) ?? invitation;
+          reply.text = safeSupport(modelText, expected, { workedExample, foldCase }) ?? invitation;
         }
       }
     }

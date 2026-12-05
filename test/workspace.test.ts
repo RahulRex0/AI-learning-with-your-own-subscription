@@ -166,7 +166,9 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
         options: [],
         explanation: teachingRubric, hints: ['Think about how many moves each visited room is from the start.'],
       }],
-    } : learnerRequest === 'Explain what an unweighted edge means.' ? {
+    } : learnerRequest === 'Teach me how to calculate force for a 2 kg cart accelerating at 3 m/s². Show the calculation.' ? {
+      text: 'Multiply the mass by the acceleration to get 6 N.', activity: 'learning', components: [],
+    } : learnerRequest === 'Explain what an unweighted edge means.' || learnerRequest.startsWith('Review my answer') ? {
       text: 'Every edge counts as one step.', activity: 'learning', components: [],
     } : grading ? {
       text: 'Correct. Acceleration is the change in velocity over time.',
@@ -636,6 +638,9 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const graphNotes = await guided.json('/materials', 201, 'POST', {
       name: 'Graph search notes.txt', mimeType: 'text/plain', content: teachingSourceQuote, sessionId: guidedSession.id,
     });
+    const extraGraphNotes = await guided.json('/materials', 201, 'POST', {
+      name: 'Extra graph search notes.txt', mimeType: 'text/plain', content: teachingSourceQuote, sessionId: guidedSession.id,
+    });
     const guidedPath = '/sessions/' + guidedSession.id + '/messages';
     async function guidedTurn(path: string, body: object, action?: string) {
       const response = await guided.request(path, 'POST', { provider, ...body });
@@ -647,6 +652,14 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       assert.equal(envelope.teachingAction?.kind, action);
       return { event, envelope };
     }
+    const { event: calculation } = await guidedTurn(guidedPath, {
+      content: 'Teach me how to calculate force for a 2 kg cart accelerating at 3 m/s². Show the calculation.',
+    });
+    assert.equal(calculation.assistantMessage.interactionIntent, 'worked_example');
+    assert.equal(calculation.artifacts.length, 0);
+    const { event: directFeedback } = await guidedTurn(guidedPath, { content: 'Review my answer: Each edge counts as one step.' });
+    assert.equal(directFeedback.assistantMessage.interactionIntent, 'explain');
+    assert.equal(directFeedback.artifacts.length, 0);
     const { event: diagnostic } = await guidedTurn(guidedPath, {
       content: 'Teach me to find shortest paths in unweighted graphs.', sourceMode: 'materials',
     }, 'diagnose');
@@ -655,6 +668,13 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.ok(skillId);
     assert.equal(diagnosticItem.state.adaptive.purpose, 'diagnostic');
     assert.equal(diagnosticItem.component.explanation, undefined);
+    const requestsBeforeChatHint = upstreamRequests.length;
+    const chatHint = await terminal(await guided.request(guidedPath, 'POST', { provider, content: 'Give me a hint.' }));
+    assert.match(chatHint.assistantMessage.content, /controls on the active question/);
+    assert.equal(upstreamRequests.length, requestsBeforeChatHint);
+    assert.equal(chatHint.session.mode, 'adaptive');
+    assert.deepEqual(new Set(diagnosticItem.state.quizScope.materialIds), new Set([graphNotes.id, extraGraphNotes.id]));
+    assert.equal((await guided.request('/materials/' + extraGraphNotes.id, 'DELETE')).status, 204);
     const wrongAnswer = { answerQuizId: diagnosticItem.id, content: 'Use a stack and return the first path.' };
     const { event: firstMiss } = await guidedTurn(guidedPath, wrongAnswer);
     assert.match(firstMiss.assistantMessage.content, /Compare the lengths/);
@@ -667,6 +687,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.match(workedContext.teachingAction.missedCriterion, /order/);
     assert.match(worked.assistantMessage.content, /Count the doors/);
     const practice = worked.artifacts[0];
+    assert.deepEqual(practice.state.quizScope, { sourceMode: 'materials', materialIds: [graphNotes.id] });
     assert.equal(practice.state.adaptive.conceptId, skillId);
     assert.equal(practice.state.adaptive.purpose, 'practice');
     await guided.json('/artifacts/' + practice.id + '/quiz', 200, 'POST', { action: 'hint' });
@@ -695,10 +716,14 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     await guided.json(guidedPath, 409, 'POST', { provider, ...review });
     await admin.query(`UPDATE ${schema}.concepts SET verification_due_at=now() - interval '1 minute' WHERE id=$1`, [skillId]);
     const reviewSession = await guided.json('/sessions', 201, 'POST', { mode: 'adaptive', projectId: guidedProject.id });
+    await guided.json('/materials', 201, 'POST', {
+      name: 'Unrelated notes.txt', mimeType: 'text/plain', content: 'An unrelated discussion topic.', projectId: guidedProject.id,
+    });
     const reviewPath = '/sessions/' + reviewSession.id + '/messages';
     const { event: delayed, envelope: delayedContext } = await guidedTurn(reviewPath, review, 'delayed');
     assert.ok(delayedContext.recentQuizQuestions.includes(teachingQuestions.transfer));
     assert.deepEqual(delayed.artifacts[0].state.quizScope, { sourceMode: 'materials', materialIds: [graphNotes.id] });
+    assert.equal(delayedContext.studyExcerpts.length, 1);
     assert.equal(delayedContext.studyExcerpts[0].excerpt, teachingSourceQuote);
     const delayedItem = delayed.artifacts[0];
     assert.equal(delayedItem.state.adaptive.purpose, 'delayed');
@@ -710,8 +735,27 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       { content: 'Quiz me on graph search.' }, 'diagnose');
     assert.equal(adaptivePractice.artifacts[0].state.adaptive.purpose, 'diagnostic');
 
+    const beforeMemoryOff = (await guided.json('/export')).evidence.length;
+    const heldGradeBody = 'Hold this fixture: correct answer while memory is disabled.';
+    const heldGrade = guidedTurn('/sessions/' + defaultQuiz.id + '/messages', {
+      content: heldGradeBody, answerQuizId: adaptivePractice.artifacts[0].id,
+    });
+    await eventually(() => heldRequests.get(heldGradeBody), Boolean);
+    await guided.json('/settings', 200, 'PATCH', { memoryEnabled: false });
+    heldRequests.get(heldGradeBody)!();
+    assert.equal((await heldGrade).event.answeredQuiz.state.quizOutcome, 'independent');
+    assert.equal((await guided.json('/export')).evidence.length, beforeMemoryOff);
+    await guided.json('/settings', 200, 'PATCH', { memoryEnabled: true });
+
     await admin.query(`UPDATE ${schema}.concepts SET verification_due_at=now() - interval '1 minute' WHERE id=$1`, [skillId]);
-    const { event: laterCheck } = await guidedTurn(reviewPath, review, 'delayed');
+    assert.equal((await guided.request('/materials/' + graphNotes.id, 'DELETE')).status, 204);
+    const missingReviewSources = await guided.json(reviewPath, 422, 'POST', { provider, ...review });
+    assert.match(missingReviewSources.error, /original study materials are unavailable/i);
+    const replacement = await guided.json('/materials', 201, 'POST', {
+      name: 'Replacement graph notes.txt', mimeType: 'text/plain', content: teachingSourceQuote, sessionId: reviewSession.id,
+    });
+    const { event: laterCheck } = await guidedTurn(reviewPath, { ...review, materialIds: [replacement.id] }, 'delayed');
+    assert.deepEqual(laterCheck.artifacts[0].state.quizScope, { sourceMode: 'materials', materialIds: [replacement.id] });
     assert.equal(laterCheck.artifacts[0].component.question, repeatRetention);
     const { event: lapse } = await guidedTurn(reviewPath, { ...wrongAnswer, answerQuizId: laterCheck.artifacts[0].id });
     assert.equal(lapse.answeredQuiz.state.done, true);
@@ -739,12 +783,11 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const sessionPath = '/sessions/' + clientSessionId;
     const messagePath = sessionPath + '/messages';
     const statusPath = (id: string) => sessionPath + '/turns/' + id;
-    const pause = () => new Promise(resolve => setTimeout(resolve, 25));
     async function eventually<T>(read: () => T | Promise<T>, condition: (value: T) => boolean) {
       for (let attempts = 0; attempts < 120; attempts++) {
         const value = await read();
         if (condition(value)) return value;
-        await pause();
+        await new Promise(resolve => setTimeout(resolve, 25));
       }
       assert.fail('Timed out waiting for the retry fixture.\n' + logs);
     }

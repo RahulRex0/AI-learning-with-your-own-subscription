@@ -28,6 +28,13 @@ export function publicArtifact(artifact: Artifact): Artifact {
   return { ...artifact, component, state };
 }
 
+export async function learningMemoryEnabled(db: Database, userId: string): Promise<boolean> {
+  const { rows: [account] } = await db.query<{ enabled: boolean }>(`
+    SELECT settings->'memoryEnabled' IS DISTINCT FROM 'false'::jsonb AS enabled
+    FROM users WHERE id=$1 FOR SHARE`, [userId]);
+  return account?.enabled === true;
+}
+
 export async function resolveConcept(
   db: Database,
   userId: string,
@@ -86,6 +93,17 @@ function questionKey(question: string) {
   return createHash('sha256').update(normalized).digest('hex');
 }
 
+async function previouslyShownUnscoredQuestion(db: Database, userId: string, conceptId: string, sourceId: string, itemKey: string) {
+  // A reveal or skip exposes the question without adding a graded evidence row.
+  const { rows } = await db.query<{ question: string | null }>(`
+    SELECT a.component->>'question' AS question
+    FROM artifacts a JOIN study_sessions s ON s.id=a.session_id AND s.user_id=a.user_id
+    WHERE a.user_id=$1 AND a.id<>$2 AND NOT s.temporary AND a.component->>'type'='quiz'
+      AND a.state->'adaptive'->>'conceptId'=$3 AND a.state->>'quizOutcome' IN ('revealed','skipped')`,
+    [userId, sourceId, conceptId]);
+  return rows.some(({ question }) => question !== null && questionKey(question) === itemKey);
+}
+
 export async function recordAssessment(
   db: Database,
   userId: string,
@@ -128,7 +146,7 @@ export async function recordAssessment(
   const matchesReview = current.verificationDueAt?.toISOString() === evidence?.verificationDueAt;
   if (evidence?.purpose === 'delayed' && current.reviewDue && matchesReview) {
     if (outcome === 'independent') {
-      if (!current.seenItem) {
+      if (!current.seenItem && itemKey && !await previouslyShownUnscoredQuestion(db, userId, conceptId, sourceId, itemKey)) {
         status = 'verified';
         reviewInterval = repeatVerificationDays;
       }
@@ -403,7 +421,7 @@ learningRoutes.post('/artifacts/:id/review', async (req, res) => {
       `UPDATE artifacts SET state=jsonb_set(state, '{schedule}', COALESCE(state->'schedule','{}'::jsonb) || $3::jsonb),updated_at=now() WHERE id=$1 AND user_id=$2`,
       [id, user.id, JSON.stringify({ [cardIndex]: { dueAt: schedule.dueAt, interval: schedule.interval } })],
     );
-    if (card.concept && !artifact.temporary && user.settings.memoryEnabled !== false) {
+    if (card.concept && !artifact.temporary && user.settings.memoryEnabled !== false && await learningMemoryEnabled(db, user.id)) {
       const score = { again: 20, hard: 50, good: 75, easy: 90 }[rating];
       await recordAssessment(db, user.id, artifact.projectId, 'card', id, { concept: card.concept, score });
     }
@@ -477,7 +495,8 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
       [id, user.id, { ...artifact.state, ...state, feedback: state.feedback, ...(quizOutcome ? { quizOutcome } : {}) }],
     );
     const concept = item.concept ?? (adaptive ? item.title : undefined);
-    if (concept && score !== undefined && assessedOutcome && !artifact.temporary && user.settings.memoryEnabled !== false) {
+    if (concept && score !== undefined && assessedOutcome && !artifact.temporary && user.settings.memoryEnabled !== false
+      && await learningMemoryEnabled(db, user.id)) {
       await recordAssessment(db, user.id, artifact.projectId, 'quiz', id, {
         concept,
         score: quizMasteryScore(score, usedSupport),

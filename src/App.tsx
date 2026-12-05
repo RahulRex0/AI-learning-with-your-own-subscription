@@ -2,7 +2,7 @@
 
 import {
   ArrowDown, ArrowUpRight, BookOpen, ChevronDown, ChevronRight, Clock3, Download, Ellipsis, FileText, Folder, History,
-  Keyboard, Layers, LibraryBig, Menu, MessageCircle, NotebookPen, PanelLeft, PanelRight, Pencil, Plus, RotateCcw, Settings2, Target, X,
+  Keyboard, Layers, LibraryBig, Menu, MessageCircle, NotebookPen, PanelLeft, PanelRight, Pencil, Plus, RotateCcw, Settings2, Square, Target, X,
 } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
@@ -25,7 +25,7 @@ import { KnowledgeEvidence } from './KnowledgeEvidence'
 import { Preferences, type PreferencesTab } from './Preferences'
 import { AccountForm } from './AccountForm'
 import { ChatGPTApprovalDialog } from './ChatGPTApprovalDialog'
-import { dueCards, dueRetentionChecks, modeInfo, modeOrder, physicsExample, retentionCheckDue, starters, tones } from './study'
+import { dueCards, dueRetentionChecks, modeInfo, modeOrder, nextRetentionCheckTime, physicsExample, retentionCheckDue, starters, tones } from './study'
 import { useMobileNavigation } from './useMobileNavigation'
 import { useMobileWorkspace } from './useMobileWorkspace'
 import { clearDraft, fingerprintRequest, forgetTurn, newRequestId, pendingTurns, readDraft, saveDraft, saveTurn, type ComposerDraft, type DraftEntry } from './retry-state'
@@ -97,6 +97,7 @@ async function checkTurn(sessionId: string, requestId: string, isCurrent = () =>
 
 export function App() {
   const [data, setData] = useState<Workspace>()
+  const [retentionClock, setRetentionClock] = useState(Date.now)
   const [view, setView] = useState<View>('study')
   const [projectId, setProjectId] = useState<string>()
   const [viewProjectId, setViewProjectId] = useState<string>()
@@ -191,7 +192,9 @@ export function App() {
   const planEffort = selection?.reasoningEffort && planEfforts?.includes(selection.reasoningEffort)
     ? selection.reasoningEffort
     : undefined
-  const dueCount = dueCards(data).length + dueRetentionChecks(data).length
+  const dueRetention = dueRetentionChecks(data, retentionClock)
+  const nextRetentionCheck = nextRetentionCheckTime(data, retentionClock)
+  const dueCount = dueCards(data).length + dueRetention.length
   const current = modeInfo[mode]
   const currentSessionId = session?.session.id
   const hasReasoning = Boolean(reasoningSummary.trim())
@@ -201,6 +204,19 @@ export function App() {
     projectId, parentSessionId: currentSessionId ? undefined : draftParentId, temporary: !currentSessionId && temporaryDraft,
     teachingReviewConceptId, provider: publicProvider(selection),
   }), [value, linked, files.length, mode, quizOptions, sourcesOnly, search, searchQuery, projectId, currentSessionId, draftParentId, temporaryDraft, teachingReviewConceptId, selection])
+
+  useEffect(() => {
+    if (!Number.isFinite(nextRetentionCheck)) return
+    const update = () => setRetentionClock(Date.now())
+    // Browser timers have a signed 32-bit limit. Longer waits get rescheduled when this timer fires.
+    const delay = Math.min(2_147_483_647, Math.max(0, nextRetentionCheck - Date.now()))
+    const timer = window.setTimeout(update, delay)
+    window.addEventListener('focus', update)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', update)
+    }
+  }, [nextRetentionCheck, retentionClock])
 
   useEffect(() => {
     if (draftAccountId && !loading) saveDraft(draftAccountId, currentSessionId, composerDraft, currentSessionId ? undefined : sessionCreation.current)
@@ -1221,14 +1237,14 @@ export function App() {
               {issue && <div className="page-notice"><p className="notice error" role="alert">{issue}</p></div>}
               {data && <Library key={`${view}:${scopedProjectId}`} view={view} data={data} project={project}
                 openSession={id => void openSession(id)} openArtifact={openArtifact} openMaterial={item => void showMaterial(item)} openNote={showNote}
-                openKnowledge={item => { setSelectedConcept(item); showModal('knowledge') }} checkRetention={startRetentionCheck}
+                openKnowledge={item => { setSelectedConcept(item); showModal('knowledge') }} dueRetention={dueRetention} checkRetention={startRetentionCheck}
                 openExample={openExample} upload={items => void addLibraryFiles(items)} importDeck={file => void importDeck(file)} />}
             </>}
           </div>
           {pane && <aside ref={paneRef} tabIndex={-1} className="workspace-pane" aria-label="Learning workspace">
             {artifact ? <>
               <LearningWorkspace key={artifact.id} artifact={artifact} onPatch={patchArtifact} onAction={onArtifactAction}
-                onEdit={editArtifact} initialDueOnly={data?.settings.deckDueOnly}
+                onEdit={editArtifact} initialDueOnly={data?.settings.deckDueOnly} draftAccountId={data?.user.id}
                 saveIssue={artifactIssue && { ...artifactIssue, recover: () => artifactQueue.recover(artifact.id) }}
                 onQuizSummary={id => api<QuizSummary>(`/artifacts/${id}/quiz-summary`)}
                 expanded={expanded} onExpand={() => setExpanded(!expanded)} onClose={() => { setPane(false); setExpanded(false) }} />
@@ -1239,6 +1255,10 @@ export function App() {
               {session?.materials.map(item => <button className="library-row" key={item.id} onClick={() => void showMaterial(item)}><FileText size={18} /><span><strong>{item.name}</strong></span></button>)}
               {session?.artifacts.map(item => <ArtifactCard key={item.id} artifact={toArtifact(item)} onOpen={() => openArtifact(item)} />)}
             </div>}
+            {overlayOpen && busy && <div className="pane-actions"><button className="button composer-stop" type="button" disabled={replyPhase === 'stopping'} onClick={() => {
+              stopResponse()
+              paneRef.current?.focus({ preventScroll: true })
+            }}><Square size={12} fill="currentColor" aria-hidden="true" />{replyPhase === 'stopping' ? 'Stopping…' : 'Stop response'}</button></div>}
           </aside>}
         </div>
       </main>
@@ -1277,7 +1297,7 @@ export function App() {
         </div>
       </Dialog>}
       {modal === 'knowledge' && concept && <Dialog title={concept.concept} wide onClose={() => setModal(null)}>
-        <KnowledgeEvidence key={concept.id} concept={concept} onChanged={async () => { await refresh() }} onRemoved={() => setModal(null)}
+        <KnowledgeEvidence key={concept.id} concept={concept} retentionDue={retentionCheckDue(concept, retentionClock)} onChanged={async () => { await refresh() }} onRemoved={() => setModal(null)}
           onRetentionCheck={data?.settings.memoryEnabled ? () => startRetentionCheck(concept) : undefined}
           onPractice={studyMode => {
             newSession(concept.projectId ?? undefined, studyMode)

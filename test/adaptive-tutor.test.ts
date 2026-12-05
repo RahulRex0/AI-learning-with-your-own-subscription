@@ -57,7 +57,7 @@ test('adaptive progress uses a private grading rubric and validates a fresh conc
 });
 
 test('adaptive written feedback returns a rubric-backed hint and discards a leaked or malformed hint', async t => {
-  const expectedAnswer = 'Expected answer: Paris. It is the capital of France.';
+  const expectedAnswer = 'Expected answer: Paris (the capital of France).';
   let targetedHint: string | number = 'Think about where the national government is based.';
   stubTutor(t, ({ messages }) => {
     assert.equal(JSON.parse(messages.at(-1)!.content).quizSubmission.expectedAnswer, expectedAnswer);
@@ -87,11 +87,12 @@ test('adaptive written feedback returns a rubric-backed hint and discards a leak
 test('adaptive cloze retains the selected format and materials-only source validation', async t => {
   const quote = 'The stored energy of water at height is gravitational potential energy.';
   let supported = true;
+  let beforeBlank = 'Water stored at a height has';
   stubTutor(t, ({ messages }) => {
     assert.equal(JSON.parse(messages.at(-1)!.content).teachingAction.concept, 'Mechanical energy');
     return {
       text: 'Try filling the blank.', activity: 'learning',
-      components: [{ type: 'quiz', title: 'Energy', beforeBlank: 'Water stored at a height has', missingWords: 'gravitational potential energy', options: [] }],
+      components: [{ type: 'quiz', title: 'Energy', beforeBlank, missingWords: 'gravitational potential energy', options: [] }],
       materialEvidence: [{ id: 'M1', quote: supported ? quote : 'The opposite of the given text.' }],
     };
   });
@@ -113,4 +114,24 @@ test('adaptive cloze retains the selected format and materials-only source valid
   const ungrounded = await runTutor(input);
   assert.match(ungrounded.text, /study materials do not state enough/u);
   assert.deepEqual(ungrounded.components, []);
+
+  supported = true;
+  beforeBlank = 'Gravitational Potential Energy is also called';
+  await assert.rejects(runTutor(input), { code: 'response_schema_invalid' });
+});
+
+test('a signed numerical answer does not suppress a genuinely different worked example', async t => {
+  const text = 'In the first example, the temperature drops from 10 degrees to 6. Since 6 < 10 and elapsed time > 0, the change is −4.';
+  stubTutor(t, () => ({
+    text, activity: 'learning',
+    components: [{ type: 'quiz', title: 'Change over time', question: 'It starts at 2 °C and reaches 6 °C. What is the signed change in degrees?',
+      options: [], explanation: '+4', concept: 'Signed change' }],
+  }));
+  const reply = await runTutor({
+    mode: 'adaptive', provider, messages: [{ role: 'user', content: 'Next' }],
+    teachingAction: { kind: 'worked_example', skill: { concept: 'Signed change' } },
+  });
+  assert.equal(reply.text, text);
+  assert.equal(reply.activity, 'learning');
+  assert.equal(reply.components.length, 1);
 });

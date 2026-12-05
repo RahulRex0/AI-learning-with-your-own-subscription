@@ -3,7 +3,7 @@ import {
   Eye, FileText, GitFork, Layers3, Lightbulb, Maximize2, Minimize2, Pencil, Route, SlidersHorizontal,
   Sparkles, X,
 } from 'lucide-react'
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkMath from 'remark-math'
@@ -12,6 +12,7 @@ import type { Component } from '../shared/protocol'
 import { quizRunSchema, type QuizSummary } from '../shared/quiz'
 import { ArtifactEditor } from './ArtifactEditor'
 import type { ArtifactStateMutation } from './artifact-state'
+import { readQuizDraft, saveQuizDraft } from './retry-state'
 import { teachingCheckLabels, type TeachingCheckPurpose } from './study'
 import './workspace.css'
 
@@ -49,6 +50,7 @@ interface WorkspaceProps {
   onAction?: (action: WorkspaceAction) => void | Promise<void>
   onEdit?: (edit: ArtifactEdit) => Promise<void>
   onQuizSummary?: (id: string) => Promise<QuizSummary>
+  draftAccountId?: string
   saveIssue?: { message: string; retryable: boolean; recover: () => void }
   initialDueOnly?: boolean
   onClose?: () => void
@@ -126,7 +128,7 @@ export function ArtifactCard({ artifact, onOpen }: { artifact: WorkspaceArtifact
 }
 
 export function LearningWorkspace({
-  artifact, onPatch, onAction, onEdit, onQuizSummary, saveIssue, initialDueOnly, onClose, onExpand, expanded, className = '',
+  artifact, onPatch, onAction, onEdit, onQuizSummary, draftAccountId, saveIssue, initialDueOnly, onClose, onExpand, expanded, className = '',
 }: WorkspaceProps) {
   const { data, state = {} } = artifact
   const [editing, setEditing] = useState(false)
@@ -169,7 +171,7 @@ export function LearningWorkspace({
         {editing && editable && onEdit && <ArtifactEditor data={data} revision={artifactRevision(state)} onSave={onEdit} onClose={() => setEditing(false)} />}
         {!editing && data.type === 'flashcards' && <Deck data={data} state={state} initialDueOnly={initialDueOnly} onPatch={onPatch} onAction={onAction} />}
         {!editing && data.type === 'roadmap' && <Roadmap data={data} state={state} onPatch={onPatch} onAction={onAction} />}
-        {data.type === 'quiz' && <Quiz data={data} state={state} onPatch={onPatch} onAction={onAction} purpose={purpose}
+        {data.type === 'quiz' && <Quiz data={data} state={state} onPatch={onPatch} onAction={onAction} purpose={purpose} artifactId={artifact.id} draftAccountId={draftAccountId}
           loadSummary={onQuizSummary ? () => onQuizSummary(artifact.id) : undefined} />}
         {data.type === 'simulation' && <Simulation data={data} state={state} onPatch={onPatch} onAction={onAction} />}
         {data.type === 'graph' && <Graph data={data} state={state} onPatch={onPatch} />}
@@ -360,11 +362,14 @@ function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>
   )
 }
 
-function Quiz({ data, state, onPatch, onAction, purpose, loadSummary }: InteractiveProps<'quiz'> & { purpose?: TeachingCheckPurpose; loadSummary?: () => Promise<QuizSummary> }) {
+function Quiz({ data, state, onPatch, onAction, purpose, loadSummary, artifactId, draftAccountId }: InteractiveProps<'quiz'> & {
+  purpose?: TeachingCheckPurpose; loadSummary?: () => Promise<QuizSummary>; artifactId: string; draftAccountId?: string
+}) {
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
-  const [editedDraft, setEditedDraft] = useState<string>()
-  const draft = editedDraft ?? textValue(state.draft)
+  const serverDraft = textValue(state.draft)
+  const [editedDraft, setEditedDraft] = useState(() => draftAccountId ? readQuizDraft(draftAccountId, artifactId, serverDraft) : undefined)
+  const draft = editedDraft ?? serverDraft
   const [summary, setSummary] = useState<QuizSummary>()
   const questionId = useId()
   const choice = numeric(state.choice, numeric(state.answer, -1))
@@ -380,6 +385,10 @@ function Quiz({ data, state, onPatch, onAction, purpose, loadSummary }: Interact
   const feedback = textValue(state.feedback)
   const run = quizRunSchema.safeParse(state.quizRun).data
   const finalQuestion = Boolean(run && run.number === run.options.length)
+
+  useEffect(() => {
+    if (finished && draftAccountId) saveQuizDraft(draftAccountId, artifactId)
+  }, [finished, draftAccountId, artifactId])
 
   async function interact(action: 'hint' | 'answer' | 'reveal' | 'skip') {
     if (!onAction || (action === 'answer' && (!hasAnswer || alreadySubmitted)) || pending || finished) return
@@ -436,7 +445,11 @@ function Quiz({ data, state, onPatch, onAction, purpose, loadSummary }: Interact
         ) : (
           <textarea className="lw-note-input" aria-labelledby={questionId} value={finished ? textValue(state.writtenAnswer, draft) : draft} disabled={finished || !!pending}
             placeholder="Write your answer…" maxLength={2_000}
-            onChange={event => setEditedDraft(event.target.value)} onBlur={() => {
+            onChange={event => {
+              const value = event.target.value
+              setEditedDraft(value)
+              if (draftAccountId) saveQuizDraft(draftAccountId, artifactId, { value, serverDraft })
+            }} onBlur={() => {
               if (editedDraft === undefined) return
               onPatch({ type: 'set', values: { draft: editedDraft } })
               setEditedDraft(undefined)

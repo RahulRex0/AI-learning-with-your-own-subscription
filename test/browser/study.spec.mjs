@@ -375,15 +375,72 @@ test('an Adaptive Study check reopens after refresh and progresses to independen
   const check = page.getByRole('region', { name: 'Knowledge check' });
   await expect(check.getByText('Starting check', { exact: true })).toBeVisible();
   const originalSession = currentSession(page);
+  const answer = check.getByRole('textbox');
+  await answer.fill('The remaining range is cut in half.');
+  await expect(answer).toBeFocused();
   await page.reload();
   await expect(check.getByText('Starting check', { exact: true })).toBeVisible();
-  await check.getByRole('textbox').fill('The remaining range is cut in half.');
+  await expect(answer).toHaveValue('The remaining range is cut in half.');
   await button(check, 'Check answer').click();
   await button(check, 'Next question').click();
   await expect(check.getByText('Application check', { exact: true })).toBeVisible();
   await expect(check.getByText('How would you use binary search to find an unused seat number?')).toBeVisible();
   expect(currentSession(page)).toBe(originalSession);
   expect((await sessionDetail(page)).session.mode).toBe('adaptive');
+});
+
+test('on mobile, a learner can stop grading without closing the Adaptive Study check', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await expect(editor(page)).toBeEnabled();
+  await submit(page, 'Teach me binary search');
+  await page.getByRole('button', { name: /Binary search activity Starting check/u }).click();
+  const check = page.getByRole('region', { name: 'Knowledge check' });
+  const answer = check.getByRole('textbox');
+  await answer.fill('The remaining range is cut in half.');
+
+  const releaseGrade = Promise.withResolvers();
+  await page.route(isTurn, async route => {
+    await releaseGrade.promise;
+    await route.abort().catch(() => undefined);
+  });
+
+  try {
+    const grade = page.waitForRequest(request => request.method() === 'POST' && isTurn.test(request.url()));
+    await button(check, 'Check answer').click();
+    const { requestId } = (await grade).postDataJSON();
+    const stop = page.waitForRequest(request => request.method() === 'DELETE' && request.url().endsWith('/turns/' + requestId));
+    await button(page.getByRole('complementary', { name: 'Learning workspace' }), 'Stop response').click();
+    await stop;
+    await expect(button(check, 'Check answer')).toBeEnabled();
+    await expect(answer).toHaveValue('The remaining range is cut in half.');
+  } finally {
+    releaseGrade.resolve();
+  }
+});
+
+test('a scheduled retention check appears while the revision queue stays open', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  const concept = {
+    id: randomUUID(), projectId: null, concept: 'Hashing', mastery: 80, evidenceCount: 2,
+    misconception: null, dueAt: null, verificationDueAt: new Date(now + 60_000).toISOString(), masteryStatus: 'provisional',
+  };
+  await page.route(isWorkspace, async route => {
+    const response = await route.fetch();
+    const workspace = await response.json();
+    workspace.knowledge = [concept];
+    await route.fulfill({ response, json: workspace });
+  });
+
+  await openStudy(page);
+  const revisionQueue = page.getByRole('button', { name: /^Revision queue/u });
+  await revisionQueue.click();
+  const check = button(page, 'Check retention for Hashing');
+  await expect(check).toHaveCount(0);
+  await page.clock.fastForward(61_000);
+  await expect(check).toBeVisible();
+  await expect(revisionQueue.locator('.nav-count')).toHaveText('1');
 });
 
 test('the revision queue sends a saved retention draft for the correct project concept', async ({ page }) => {

@@ -15,6 +15,7 @@ const draftSchema = z.object({
 const draftEntrySchema = z.object({
   draft: draftSchema, revision: z.uuid(), clientSessionId: z.uuid().optional(), pendingMaterialIds: z.array(z.uuid()).max(10).optional(),
 })
+const quizDraftSchema = z.object({ value: z.string().max(2000), serverDraft: z.string().max(2000) })
 const attemptSchema = z.object({ id: z.uuid(), fingerprint: z.string(), draftRevision: z.uuid().optional() })
 const attemptsSchema = z.array(attemptSchema).max(12)
 
@@ -22,8 +23,8 @@ export type ComposerDraft = z.infer<typeof draftSchema>
 export type DraftEntry = z.infer<typeof draftEntrySchema>
 export type PendingTurn = z.infer<typeof attemptSchema>
 
-const storageKey = (accountId: string, kind: 'draft' | 'turns', sessionId?: string) =>
-  `study-ai:${accountId}:${kind}:${sessionId ?? 'new'}`
+const storageKey = (accountId: string, kind: 'draft' | 'turns' | 'quiz-draft', id?: string) =>
+  `study-ai:${accountId}:${kind}:${id ?? 'new'}`
 
 function read<T>(key: string, schema: z.ZodType<T>): T | undefined {
   try {
@@ -79,6 +80,15 @@ export function clearDraft(accountId: string, sessionId?: string, expectedRevisi
   if (expectedRevision && readDraft(accountId, sessionId)?.revision !== expectedRevision) return false
   write(storageKey(accountId, 'draft', sessionId))
   return true
+}
+
+export function readQuizDraft(accountId: string, artifactId: string, serverDraft: string) {
+  const draft = read(storageKey(accountId, 'quiz-draft', artifactId), quizDraftSchema)
+  return draft?.serverDraft === serverDraft ? draft.value : undefined
+}
+
+export function saveQuizDraft(accountId: string, artifactId: string, draft?: z.infer<typeof quizDraftSchema>) {
+  write(storageKey(accountId, 'quiz-draft', artifactId), draft)
 }
 
 export async function fingerprintRequest(value: unknown) {

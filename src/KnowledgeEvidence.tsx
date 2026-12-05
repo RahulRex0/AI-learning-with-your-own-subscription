@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { CalendarClock, Layers, Target, Trash2 } from 'lucide-react'
 import { api, type Knowledge } from './api'
-import { formatDate, masteryStatusLabels, retentionCheckDue, teachingCheckLabels, type TeachingCheckPurpose } from './study'
+import { formatDate, masteryStatusLabels, teachingCheckLabels, type TeachingCheckPurpose } from './study'
 
 interface Evidence {
   sourceType: 'tutor' | 'card' | 'quiz'
@@ -20,13 +20,14 @@ const outcomes: Record<NonNullable<Evidence['outcome']>, string> = {
 
 interface Props {
   concept: Knowledge
+  retentionDue: boolean
   onChanged: () => Promise<void>
   onRemoved: () => void
   onPractice: (mode: 'quiz' | 'flashcards') => void
   onRetentionCheck?: () => void
 }
 
-export function KnowledgeEvidence({ concept, onChanged, onRemoved, onPractice, onRetentionCheck }: Props) {
+export function KnowledgeEvidence({ concept, retentionDue, onChanged, onRemoved, onPractice, onRetentionCheck }: Props) {
   const [misconception, setMisconception] = useState(concept.misconception ?? '')
   const [records, setRecords] = useState<Evidence[]>()
   const [confirm, setConfirm] = useState(false)
@@ -66,7 +67,6 @@ export function KnowledgeEvidence({ concept, onChanged, onRemoved, onPractice, o
   }
 
   const mastery = Math.round(concept.mastery)
-  const retentionDue = retentionCheckDue(concept)
   return <>
     <div className="evidence-summary">
       {concept.masteryStatus && <div><strong>{masteryStatusLabels[concept.masteryStatus]}</strong></div>}

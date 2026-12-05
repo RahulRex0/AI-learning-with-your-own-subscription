@@ -42,15 +42,24 @@ export const teachingCheckLabels = {
 
 export type TeachingCheckPurpose = keyof typeof teachingCheckLabels
 
-export function retentionCheckDue(concept: Knowledge, now = Date.now()) {
+function retentionCheckTime(concept: Knowledge) {
   return (concept.masteryStatus === 'provisional' || concept.masteryStatus === 'verified')
-    && !!concept.verificationDueAt && Date.parse(concept.verificationDueAt) <= now
+    && concept.verificationDueAt ? Date.parse(concept.verificationDueAt) : NaN
 }
 
-export function dueRetentionChecks(data?: Workspace) {
-  if (!data?.settings.memoryEnabled) return []
-  const now = Date.now()
-  return data.knowledge.filter(concept => retentionCheckDue(concept, now))
+export function retentionCheckDue(concept: Knowledge, now = Date.now()) {
+  return retentionCheckTime(concept) <= now
+}
+
+export function dueRetentionChecks(data: Workspace | undefined, now: number) {
+  return data?.settings.memoryEnabled ? data.knowledge.filter(concept => retentionCheckDue(concept, now)) : []
+}
+
+export function nextRetentionCheckTime(data: Workspace | undefined, now: number) {
+  return data?.settings.memoryEnabled ? data.knowledge.reduce((earliest, concept) => {
+    const scheduled = retentionCheckTime(concept)
+    return scheduled > now ? Math.min(earliest, scheduled) : earliest
+  }, Infinity) : Infinity
 }
 
 export function dueCards(data?: Workspace) {

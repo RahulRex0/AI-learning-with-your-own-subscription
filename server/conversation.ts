@@ -6,10 +6,10 @@ import { quizOptionsSchema, quizOutcomeSchema, quizRunSchema, type QuizRun } fro
 import { rateLimit, type Account } from './auth.js';
 import { artifactFields, messageFields, pool, sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, ownedSession, storageLimitError, uuid, type StudySession } from './http.js';
-import { publicArtifact, recordAssessment, resolveConcept, type Artifact } from './learning.js';
+import { learningMemoryEnabled, publicArtifact, recordAssessment, resolveConcept, type Artifact } from './learning.js';
 import { getProviderCatalog, getProviderModels, ProviderError, resolveProvider, type ModelMessage } from './providers.js';
 import { requireSiwcContextApproval } from './siwc.js';
-import { isSearchAvailable, runTutor } from './tutor.js';
+import { isPracticeControl, isSearchAvailable, runTutor } from './tutor.js';
 import { completedQuizOutcome, quizMasteryScore, writtenQuizPassScore } from './quiz-policy.js';
 import { learnerMessageLimit, learnerMessageTooLarge } from './tutor-context-budget.js';
 import { assertInferenceAllowed } from './inference-access.js';
@@ -207,17 +207,26 @@ async function getKnowledge(user: Account, projectId: string | null, content: st
   return rows;
 }
 
-async function getMaterials(userId: string, session: StudySession, ids: string[]) {
+async function hasOpenAdaptiveCheck(userId: string, sessionId: string) {
+  const { rows: [check] } = await pool.query<{ open: boolean }>(`
+    SELECT a.state->'done' IS DISTINCT FROM 'true'::jsonb AS open
+    FROM artifacts a JOIN messages m ON m.id=a.message_id
+    WHERE a.user_id=$1 AND a.session_id=$2 AND a.component->>'type'='quiz' AND a.state ? 'adaptive'
+    ORDER BY m.created_at DESC,m.id DESC LIMIT 1`, [userId, sessionId]);
+  return check?.open === true;
+}
+
+async function getMaterials(userId: string, session: StudySession, ids: string[], scope: 'context' | 'selected' | 'saved') {
   const uniqueIds = [...new Set(ids)];
   const { rows } = await pool.query<{ id: string; name: string; content: string }>(`
     SELECT id,name,content FROM materials WHERE user_id=$1 AND
-      (id=ANY($2::uuid[]) OR session_id=$3 OR
+      (id=ANY($2::uuid[]) OR (NOT $6::boolean AND (session_id=$3 OR
         ($4::uuid IS NOT NULL AND project_id=$4 AND session_id IS NULL) OR
-        ($5::uuid IS NOT NULL AND session_id=$5))
+        ($5::uuid IS NOT NULL AND session_id=$5))))
     ORDER BY (id=ANY($2::uuid[])) DESC, created_at DESC LIMIT 10`,
-    [userId, uniqueIds, session.id, session.projectId, session.parentSessionId],
+    [userId, uniqueIds, session.id, session.projectId, session.parentSessionId, scope !== 'context'],
   );
-  if (uniqueIds.some((id) => !rows.some((item) => item.id === id))) {
+  if (scope !== 'saved' && uniqueIds.some((id) => !rows.some((item) => item.id === id))) {
     throw new HttpError(404, 'One or more selected study materials could not be found.');
   }
   return rows;
@@ -317,20 +326,28 @@ conversationRoutes.post('/sessions/:id/messages',
       }
       const teachingReview = payload.teachingReviewConceptId
         ? await getTeachingReview(user, session, payload.teachingReviewConceptId) : undefined;
-      const savedReviewScope = !payload.materialIds.length && payload.sourceMode === 'mixed' && !payload.search
+      const savedReviewScope = !payload.materialIds.length && !payload.search
+        && (payload.sourceMode === 'mixed' || teachingReview?.scope?.sourceMode === 'materials')
         ? teachingReview?.scope : undefined;
-      const { sourceMode, materialIds } = quiz?.scope ?? written?.scope ?? savedReviewScope ?? payload;
+      const sourceMode = quiz?.scope?.sourceMode ?? written?.scope?.sourceMode
+        ?? (!payload.search && teachingReview?.scope?.sourceMode === 'materials' ? 'materials' : payload.sourceMode);
+      const materialIds = quiz?.scope?.materialIds ?? written?.scope?.materialIds ?? savedReviewScope?.materialIds ?? payload.materialIds;
+      const savedSourcesOnly = sourceMode === 'materials' && materialIds.length > 0 && Boolean(quiz?.teachingAction || savedReviewScope);
+      const materialScope = savedSourcesOnly ? 'saved' : teachingReview && sourceMode === 'materials' && payload.materialIds.length ? 'selected' : 'context';
       if (payload.search && sourceMode === 'materials' && !quiz?.scope && !written) {
         throw new HttpError(422, 'Choose mixed sources before enabling web research.');
       }
-      const [history, knowledge, materials, activityContext] = await Promise.all([
+      const [history, knowledge, materials, activityContext, directQuizControl] = await Promise.all([
         written ? [] : getHistory(user.id, session),
         written ? [] : getKnowledge(user, session.projectId, quiz?.topic ?? payload.content, session.temporary),
-        written ? [] : getMaterials(user.id, session, materialIds),
+        written ? [] : getMaterials(user.id, session, materialIds, materialScope),
         written ? undefined : getActivityContext(user.id, session),
+        mode === 'adaptive' && !teachingReview && isPracticeControl(payload.content) && hasOpenAdaptiveCheck(user.id, session.id),
       ]);
       if (!written && sourceMode === 'materials' && materials.length === 0) {
-        throw new HttpError(422, 'Attach a study material before using materials-only mode.');
+        throw new HttpError(422, savedSourcesOnly
+          ? 'The original study materials are unavailable. Attach replacement notes to start a new check.'
+          : 'Attach a study material before using materials-only mode.');
       }
       if (controller.signal.aborted || (!request && res.destroyed)) return;
 
@@ -359,7 +376,7 @@ conversationRoutes.post('/sessions/:id/messages',
       };
       try {
         const reply = await runTutor({
-          mode,
+          mode: directQuizControl ? 'quiz' : mode,
           continueQuiz: quiz,
           quizOptions: quizRun?.options,
           teachingAction,
@@ -391,8 +408,8 @@ conversationRoutes.post('/sessions/:id/messages',
         if (controller.signal.aborted) return;
 
         const result = await storageTransaction(async (db) => {
-          const { rows: [active] } = await db.query<{ project_id: string | null }>(
-            'SELECT project_id FROM study_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE', [session.id, user.id],
+          const { rows: [active] } = await db.query<{ project_id: string | null; temporary: boolean }>(
+            'SELECT project_id,temporary FROM study_sessions WHERE id=$1 AND user_id=$2 FOR UPDATE', [session.id, user.id],
           );
           if (!active) throw new HttpError(404, 'This study session was deleted.');
           if (teachingReview && active.project_id !== session.projectId) {
@@ -400,7 +417,12 @@ conversationRoutes.post('/sessions/:id/messages',
           }
           if (controller.signal.aborted) throw controller.signal.reason;
           let answeredQuiz: Artifact | undefined;
-          const useMemory = !session.temporary && user.settings.memoryEnabled !== false;
+          const mayRecordProgress = !!written || !!teachingAction && reply.components.some(component => component.type === 'quiz');
+          const useMemory = mayRecordProgress && !active.temporary && user.settings.memoryEnabled !== false
+            && await learningMemoryEnabled(db, user.id);
+          if (teachingReview && mayRecordProgress && !useMemory) {
+            throw new HttpError(409, 'Learning memory is off. Enable it to start a retention check.');
+          }
           if (written) {
             if (!reply.assessment) throw new ProviderError('The model did not grade this answer. Try checking it again.');
             const { rows: [current] } = await db.query<{ state: Artifact['state'] }>(`

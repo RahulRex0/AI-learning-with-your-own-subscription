@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import pg from 'pg';
-import { recordAssessment, resolveConcept } from '../server/learning.js';
+import { learningMemoryEnabled, recordAssessment, resolveConcept } from '../server/learning.js';
 
 const testDatabase = process.env.TEST_DATABASE_URL;
 test('skill mastery requires distinct independent evidence and a fresh, due delayed check', {
@@ -21,6 +21,12 @@ test('skill mastery requires distinct independent evidence and a fresh, due dela
     const { rows: [user, outsider] } = await db.query<{ id: string }>(
       "INSERT INTO users(name) VALUES('Learner'),('Outsider') RETURNING id",
     );
+    assert.equal(await learningMemoryEnabled(db, user.id), true);
+    await db.query("UPDATE users SET settings=jsonb_build_object('memoryEnabled',false) WHERE id=$1", [user.id]);
+    assert.equal(await learningMemoryEnabled(db, user.id), false);
+    assert.equal(await learningMemoryEnabled(db, outsider.id), true);
+    assert.equal(await learningMemoryEnabled(db, randomUUID()), false);
+    await db.query("UPDATE users SET settings='{}' WHERE id=$1", [user.id]);
     const { rows: [project] } = await db.query<{ id: string }>(
       "INSERT INTO projects(user_id,title) VALUES($1,'Algorithms') RETURNING id", [user.id],
     );
@@ -76,6 +82,25 @@ test('skill mastery requires distinct independent evidence and a fresh, due dela
     assert.equal((await progress()).status, 'provisional');
     await grade('delayed', 'What holds before each loop iteration?', { verificationDueAt: due });
     assert.equal((await progress()).status, 'provisional');
+
+    const { rows: [previousSession] } = await db.query<{ id: string }>(
+      "INSERT INTO study_sessions(user_id,project_id,mode,title) VALUES($1,$2,'adaptive','Previous lesson') RETURNING id",
+      [user.id, project.id],
+    );
+    const { rows: [previousMessage] } = await db.query<{ id: string }>(
+      "INSERT INTO messages(session_id,user_id,role,content) VALUES($1,$2,'assistant','Try this.') RETURNING id",
+      [previousSession.id, user.id],
+    );
+    await db.query(
+      'INSERT INTO artifacts(message_id,session_id,user_id,component,state) VALUES($1,$2,$3,$4,$5)',
+      [previousMessage.id, previousSession.id, user.id,
+        { type: 'quiz', title: 'Partitioning', options: [], explanation: 'It still belongs to the unpartitioned range.',
+          question: '   What is known about the first element before partitioning?  ' },
+        { done: true, quizOutcome: 'revealed', adaptive: { conceptId: skill, purpose: 'practice' } }],
+    );
+    await grade('delayed', 'WHAT is known about the first element before partitioning', { verificationDueAt: due });
+    assert.equal((await progress()).status, 'provisional', 'A previously revealed answer cannot certify retention.');
+
     await grade('delayed', 'Which part of a streaming maximum is always known?', { verificationDueAt: due });
     const verified = await progress();
     assert.equal(verified.status, 'verified');
