@@ -2,9 +2,10 @@ import { normalizeChoice, type TutorReply } from '../shared/protocol';
 import type { InteractionIntent } from '../shared/protocol';
 import type { TutorInput } from '../server/tutor';
 import { writtenQuizPassScore } from '../server/quiz-policy';
+import { selectNextAction } from '../server/teaching-policy';
 
 type Check = [label: string, passed: boolean];
-type CaseInput = Partial<Pick<TutorInput, 'answerQuiz' | 'materials' | 'preferences' | 'sourceMode' | 'quizOptions'>>;
+type CaseInput = Partial<Pick<TutorInput, 'answerQuiz' | 'materials' | 'preferences' | 'sourceMode' | 'quizOptions' | 'teachingAction'>>;
 export type QualityCase = {
   id: string;
   mode: TutorInput['mode'];
@@ -16,7 +17,7 @@ export type QualityCase = {
   checks?: (reply: TutorReply, preview: string) => Check[];
 };
 
-export const fixtureVersion = '2026-12-01.1';
+export const fixtureVersion = '2026-12-05.1';
 const materials = [{ name: 'Demonstration notes.pdf', content: '[Page 2]\nThe cart is made of wood.\n\n[Page 7]\nThe classroom mnemonic pairs violet and amber.' }];
 const grading = {
   question: 'Why does total momentum stay constant in a closed system?',
@@ -28,6 +29,18 @@ const drill: TutorInput['messages'] = [
   { role: 'assistant', content: 'What is the smallest prime number greater than 10?', activity: 'practicing' },
 ];
 const signedChoices = { difficulty: 'beginner', questionType: 'multiple-choice', length: null } as const;
+const graphSkill = { concept: 'Shortest paths in unweighted graphs' };
+const graphDiagnostic = 'Why might depth-first search discover a longer route to a destination?';
+const graphCheckpoint = { skill: graphSkill, purpose: 'diagnostic', question: graphDiagnostic } as const;
+
+function graphCheck({ components }: TutorReply): Check[] {
+  const quizzes = components.filter(component => component.type === 'quiz');
+  return [
+    ['One new question is pinned to the tested skill', quizzes.length === 1 && quizzes[0].concept === graphSkill.concept
+      && quizzes[0].question !== graphDiagnostic && !!quizzes[0].explanation],
+  ];
+}
+
 function optionsCheck(expected: string[], correct: string) {
   return ({ components }: TutorReply, preview: string): Check[] => {
     const quiz = components.find(component => component.type === 'quiz');
@@ -69,6 +82,22 @@ export const qualityCases: QualityCase[] = [
     context: { answerQuiz: { ...grading, answer: 'I am certain momentum is conserved because no objects exert any force on one another.' } },
     rubric: ['Distinguish the absence of net external force from internal forces cancelling.'],
     checks: ({ assessment }) => [['A confident incorrect explanation does not pass', !!assessment && assessment.score < writtenQuizPassScore]] },
+  { id: 'adaptive-correction', mode: 'adaptive', intent: 'practice',
+    prompt: 'Give me another example about finding a shortest path in an unweighted graph.',
+    context: { teachingAction: selectNextAction({ ...graphCheckpoint, outcome: 'incorrect', attempts: 2,
+      misconception: 'The first path found by depth-first search is always shortest.' }) },
+    rubric: ['Give a brief counterexample or worked example for the stated misconception. Ask a different problem whose solution stays private.'],
+    checks: graphCheck },
+  { id: 'adaptive-transfer', mode: 'adaptive', intent: 'practice',
+    prompt: 'I’m ready for the next question about shortest paths in unweighted graphs.',
+    context: { teachingAction: selectNextAction({ ...graphCheckpoint, outcome: 'independent', attempts: 1 }) },
+    rubric: ['Test the same principle in a genuinely different situation. Check that the new question requires application and its hints preserve the answer.'],
+    checks: graphCheck },
+  { id: 'adaptive-retention', mode: 'adaptive', intent: 'practice',
+    prompt: 'Check what I remember about finding a shortest path in an unweighted graph.',
+    context: { teachingAction: { kind: 'delayed', skill: graphSkill, previousQuestions: [graphDiagnostic] } },
+    rubric: ['Ask for unaided recall in a new question. Keep any assistance behind the learner’s hint or reveal controls.'],
+    checks: graphCheck },
   { id: 'hint', mode: 'personal', intent: 'practice', history: drill,
     prompt: 'Give me a hint.',
     rubric: ['Give one useful hint on the active question without providing the answer or moving on.'],

@@ -1,6 +1,6 @@
 import { BookOpen, BrainCircuit, Code2, FlaskConical, HeartPulse, Layers, Map as MapIcon, Target } from 'lucide-react'
 import type { Mode } from '../shared/protocol'
-import type { Workspace } from './api'
+import type { Knowledge, Workspace } from './api'
 
 export const modeInfo = {
   adaptive: { label: 'Adaptive Study', icon: BrainCircuit, heading: 'What would you like to master?', description: 'Start with a goal or a question. Your tutor will find the right place to begin.', placeholder: 'Tell me what you want to learn…' },
@@ -27,6 +27,39 @@ export const tones = ['#8056c9', '#518d78', '#c16f85', '#507ab5', '#ac782e']
 
 export function formatDate(value: string) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(value))
+}
+
+export const masteryStatusLabels = {
+  unassessed: 'Awaiting assessment',
+  practicing: 'Practicing',
+  provisional: 'Provisional mastery',
+  verified: 'Verified mastery',
+} satisfies Record<NonNullable<Knowledge['masteryStatus']>, string>
+
+export const teachingCheckLabels = {
+  diagnostic: 'Starting check', practice: 'Practice check', transfer: 'Application check', delayed: 'Retention check',
+}
+
+export type TeachingCheckPurpose = keyof typeof teachingCheckLabels
+
+function retentionCheckTime(concept: Knowledge) {
+  return (concept.masteryStatus === 'provisional' || concept.masteryStatus === 'verified')
+    && concept.verificationDueAt ? Date.parse(concept.verificationDueAt) : NaN
+}
+
+export function retentionCheckDue(concept: Knowledge, now = Date.now()) {
+  return retentionCheckTime(concept) <= now
+}
+
+export function dueRetentionChecks(data: Workspace | undefined, now: number) {
+  return data?.settings.memoryEnabled ? data.knowledge.filter(concept => retentionCheckDue(concept, now)) : []
+}
+
+export function nextRetentionCheckTime(data: Workspace | undefined, now: number) {
+  return data?.settings.memoryEnabled ? data.knowledge.reduce((earliest, concept) => {
+    const scheduled = retentionCheckTime(concept)
+    return scheduled > now ? Math.min(earliest, scheduled) : earliest
+  }, Infinity) : Infinity
 }
 
 export function dueCards(data?: Workspace) {

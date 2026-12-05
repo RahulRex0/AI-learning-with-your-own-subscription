@@ -12,8 +12,11 @@ export const quizRunSchema = z.object({
   options: quizOptionsSchema,
 });
 
+export const quizOutcomeSchema = z.enum(['independent', 'supported', 'partial', 'incorrect', 'revealed', 'skipped']);
+
 export type QuizOptions = z.infer<typeof quizOptionsSchema>;
 export type QuizRun = z.infer<typeof quizRunSchema>;
+export type QuizOutcome = z.infer<typeof quizOutcomeSchema>;
 
 export type QuizSummary = {
   total: number;

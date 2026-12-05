@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { credentialSourceSchema, modeSchema, providerIdSchema, reasoningEfforts } from '../shared/protocol.js';
 import { cookieOptions, existingAccount, guestWorkspacesEnabled, type Account, viewAccount } from './auth.js';
-import { artifactFields, knowledgeFields, materialFields, messageFields, noteFields, pool, projectFields, reviewFields, sessionFields, storageTransaction } from './db.js';
+import { artifactFields, evidenceFields, knowledgeFields, materialFields, messageFields, noteFields, pool, projectFields, reviewFields, sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, optionalId, ownedProject, ownedSession, title, uuid } from './http.js';
 import { publicArtifact, type Artifact } from './learning.js';
 import { getAccountProviderCatalog } from './providers.js';
@@ -49,7 +49,7 @@ async function snapshot(user: Account, search?: string, includeArchived = false)
     pool.query<Artifact>(`SELECT ${artifactFields} FROM artifacts WHERE user_id=$1 ORDER BY updated_at DESC`, [user.id]),
     pool.query(`SELECT ${materialFields} FROM materials WHERE user_id=$1 ORDER BY created_at DESC`, [user.id]),
     pool.query(`SELECT ${noteFields} FROM notes WHERE user_id=$1 ORDER BY updated_at DESC`, [user.id]),
-    pool.query(`SELECT ${knowledgeFields} FROM concepts WHERE user_id=$1 ORDER BY due_at`, [user.id]),
+    pool.query(`SELECT ${knowledgeFields} FROM concepts WHERE user_id=$1 AND evidence_count>0 ORDER BY due_at`, [user.id]),
     pool.query(`SELECT ${reviewFields} FROM card_reviews WHERE user_id=$1 ORDER BY due_at`, [user.id]),
   ]);
   return {
@@ -225,9 +225,7 @@ workspaceRoutes.get('/export', async (_req, res) => {
     pool.query(`SELECT ${messageFields},session_id AS "sessionId" FROM messages WHERE user_id=$1 ORDER BY created_at,id`, [user.id]),
     pool.query(`SELECT ${materialFields},content FROM materials WHERE user_id=$1 ORDER BY created_at`, [user.id]),
     pool.query(
-      `SELECT e.concept_id AS "conceptId",e.source_type AS "sourceType",e.source_id AS "sourceId",e.score,
-        e.misconception,e.created_at AS "createdAt" FROM concept_evidence e JOIN concepts c ON c.id=e.concept_id
-        WHERE c.user_id=$1 ORDER BY e.created_at`, [user.id],
+      `SELECT concept_id AS "conceptId",${evidenceFields} FROM concept_evidence WHERE user_id=$1 ORDER BY created_at`, [user.id],
     ),
   ]);
   const { providers, searchAvailable, ...data } = summary;

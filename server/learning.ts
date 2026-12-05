@@ -1,14 +1,15 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { artifactContentRevision, artifactEditSchema, artifactRevision } from '../shared/artifact-edit.js';
 import type { Component, Assessment } from '../shared/protocol.js';
-import { quizRunSchema, type QuizSummary } from '../shared/quiz.js';
-import { artifactFields, knowledgeFields, pool, reviewFields, storageTransaction, type Database } from './db.js';
+import { quizOutcomeSchema, quizRunSchema, type QuizOutcome, type QuizSummary } from '../shared/quiz.js';
+import { artifactFields, evidenceFields, knowledgeFields, pool, reviewFields, storageTransaction, type Database } from './db.js';
 import { diagnostic } from './diagnostics.js';
 import { accountFrom, HttpError, uuid } from './http.js';
 import { completedQuizOutcome, quizMasteryScore, rubricScores } from './quiz-policy.js';
+import { adaptiveAttemptsFor, adaptiveCheckpointSchema, type TeachingPurpose } from './teaching-policy.js';
 
 export type Artifact = {
   id: string;
@@ -23,7 +24,84 @@ export type Artifact = {
 export function publicArtifact(artifact: Artifact): Artifact {
   if (artifact.component.type !== 'quiz') return artifact;
   const { correctIndex, explanation, hints, hint, ...component } = artifact.component;
-  return { ...artifact, component };
+  const { adaptiveFeedback, ...state } = artifact.state;
+  return { ...artifact, component, state };
+}
+
+export async function learningMemoryEnabled(db: Database, userId: string): Promise<boolean> {
+  const { rows: [account] } = await db.query<{ enabled: boolean }>(`
+    SELECT settings->'memoryEnabled' IS DISTINCT FROM 'false'::jsonb AS enabled
+    FROM users WHERE id=$1 FOR SHARE`, [userId]);
+  return account?.enabled === true;
+}
+
+export async function resolveConcept(
+  db: Database,
+  userId: string,
+  projectId: string | null,
+  concept: string,
+  preferredId?: string,
+): Promise<string> {
+  if (preferredId) {
+    const { rows: [preferred] } = await db.query<{ id: string }>(`
+      SELECT id FROM concepts WHERE id=$1 AND user_id=$2 AND project_id IS NOT DISTINCT FROM $3`,
+      [preferredId, userId, projectId],
+    );
+    if (preferred) return preferred.id;
+  }
+  const normalized = concept.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
+  const scope = [userId, projectId, normalized];
+  const { rows: [created] } = await db.query<{ id: string }>(`
+    INSERT INTO concepts(user_id,project_id,normalized,concept,mastery)
+    VALUES($1,$2,$3,$4,0)
+    ON CONFLICT(user_id,project_id,normalized) DO NOTHING
+    RETURNING id`,
+    [...scope, concept],
+  );
+  if (created) return created.id;
+  const { rows: [existing] } = await db.query<{ id: string }>(`
+    SELECT id FROM concepts WHERE user_id=$1 AND project_id IS NOT DISTINCT FROM $2 AND normalized=$3`, scope);
+  if (!existing) throw new HttpError(409, 'This concept just changed. Try again.');
+  return existing.id;
+}
+
+type QuizEvidence = {
+  conceptId?: string;
+  purpose: TeachingPurpose;
+  outcome: Exclude<QuizOutcome, 'revealed' | 'skipped'>;
+  hintCount: number;
+  attempts: number;
+  question: string;
+  verificationDueAt?: string;
+  missedCriterion?: string;
+};
+
+type MasteryState = {
+  status: 'unassessed' | 'practicing' | 'provisional' | 'verified';
+  cycle: number;
+  verificationDueAt: Date | null;
+  reviewDue: boolean;
+  assessed: boolean;
+  seenItem: boolean;
+};
+
+const firstVerificationDays = 7;
+const repeatVerificationDays = 30;
+
+function questionKey(question: string) {
+  const normalized = question.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim().replace(/[.?!]+$/u, '');
+  return createHash('sha256').update(normalized).digest('hex');
+}
+
+async function previouslyShownUnscoredQuestion(db: Database, userId: string, conceptId: string, sourceId: string, itemKey: string) {
+  // A reveal or skip exposes the question without adding a graded evidence row.
+  const { rows } = await db.query<{ question: string | null }>(`
+    SELECT a.component->>'question' AS question
+    FROM artifacts a JOIN study_sessions s ON s.id=a.session_id AND s.user_id=a.user_id
+    WHERE a.user_id=$1 AND a.id<>$2 AND NOT s.temporary AND a.component->>'type'='quiz'
+      AND a.state->'adaptive'->>'conceptId'=$3 AND a.state->>'quizOutcome' IN ('revealed','skipped')`,
+    [userId, sourceId, conceptId]);
+  return rows.some(({ question }) => question !== null && questionKey(question) === itemKey);
 }
 
 export async function recordAssessment(
@@ -32,25 +110,79 @@ export async function recordAssessment(
   projectId: string | null,
   sourceType: 'tutor' | 'card' | 'quiz',
   sourceId: string,
-  { concept, score, misconception }: Assessment,
+  { concept, score, misconception, missedCriterion }: Assessment,
+  evidence?: QuizEvidence,
 ) {
-  const normalized = concept.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
-  const { rows: [knowledge] } = await db.query<{ id: string }>(`
-    INSERT INTO concepts(user_id,project_id,concept,normalized,mastery,misconception,due_at)
-    VALUES($1,$2,$3,$4,$5,$6,now() + ($7::integer * interval '1 day'))
-    ON CONFLICT(user_id,project_id,normalized) DO UPDATE SET
-      mastery=LEAST(100, GREATEST(0, concepts.mastery * 0.65 + excluded.mastery * 0.35)),
-      evidence_count=concepts.evidence_count+1,
-      misconception=CASE WHEN excluded.mastery>=85 AND concepts.mastery>=70 THEN NULL
-        ELSE COALESCE(excluded.misconception,concepts.misconception) END,
-      due_at=excluded.due_at,
-      updated_at=now()
-    RETURNING id`,
-    [userId, projectId, concept, normalized, score, misconception ?? null, score >= 85 ? 7 : score >= 65 ? 3 : 1],
+  const conceptId = await resolveConcept(db, userId, projectId, concept, evidence?.conceptId);
+  const itemKey = evidence ? questionKey(evidence.question) : null;
+  const { rows: [current] } = await db.query<MasteryState>(`
+    SELECT mastery_status AS status, mastery_cycle AS cycle, verification_due_at AS "verificationDueAt",
+      COALESCE(verification_due_at<=now(),false) AS "reviewDue",
+      EXISTS (SELECT 1 FROM concept_evidence WHERE concept_id=c.id AND source_type<>'card') AS assessed,
+      EXISTS (SELECT 1 FROM concept_evidence WHERE concept_id=c.id AND item_key=$2) AS "seenItem"
+    FROM concepts c WHERE c.id=$1 FOR UPDATE OF c`, [conceptId, itemKey]);
+  if (!current) throw new HttpError(409, 'This concept just changed. Try again.');
+
+  const outcome = evidence?.outcome === 'independent' && (evidence.hintCount > 0 || evidence.attempts > 1)
+    ? 'supported' : evidence?.outcome;
+  const { rowCount } = await db.query(`
+    INSERT INTO concept_evidence(concept_id,source_type,source_id,score,misconception,purpose,outcome,
+      hint_count,attempts,item_key,missed_criterion,mastery_cycle,created_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,clock_timestamp())
+    ON CONFLICT(source_id) WHERE source_type='quiz' AND purpose IS NOT NULL DO NOTHING`,
+    [conceptId, sourceType, sourceId, score, misconception ?? null, evidence?.purpose, outcome,
+      evidence?.hintCount, evidence?.attempts, itemKey, evidence?.missedCriterion ?? missedCriterion, evidence ? current.cycle : null],
   );
-  await db.query(
-    'INSERT INTO concept_evidence(concept_id,source_type,source_id,score,misconception) VALUES($1,$2,$3,$4,$5)',
-    [knowledge.id, sourceType, sourceId, score, misconception ?? null],
+  if (!rowCount) return;
+
+  if (sourceType === 'card') {
+    await db.query('UPDATE concepts SET evidence_count=evidence_count+1, updated_at=now() WHERE id=$1', [conceptId]);
+    return;
+  }
+
+  let status = current.status === 'unassessed' ? 'practicing' : current.status;
+  let cycle = current.cycle;
+  let reviewInterval: number | null | undefined;
+  const matchesReview = current.verificationDueAt?.toISOString() === evidence?.verificationDueAt;
+  if (evidence?.purpose === 'delayed' && current.reviewDue && matchesReview) {
+    if (outcome === 'independent') {
+      if (!current.seenItem && itemKey && !await previouslyShownUnscoredQuestion(db, userId, conceptId, sourceId, itemKey)) {
+        status = 'verified';
+        reviewInterval = repeatVerificationDays;
+      }
+    } else {
+      status = 'practicing';
+      reviewInterval = null;
+      cycle += 1;
+    }
+  } else if (evidence && evidence.purpose !== 'delayed' && outcome === 'independent' && status === 'practicing') {
+    const { rows: [progress] } = await db.query<{ ready: boolean }>(`
+      WITH first_attempts AS (
+        SELECT DISTINCT ON (item_key) purpose,outcome
+        FROM concept_evidence WHERE concept_id=$1 AND mastery_cycle=$2 AND item_key IS NOT NULL
+        ORDER BY item_key,created_at,id
+      )
+      SELECT count(*) >= 2 AND COALESCE(bool_or(purpose='transfer'),false) AS ready
+      FROM first_attempts WHERE outcome='independent' AND purpose<>'delayed'`, [conceptId, cycle]);
+    if (progress?.ready) {
+      status = 'provisional';
+      reviewInterval = firstVerificationDays;
+    }
+  }
+
+  await db.query(`
+    UPDATE concepts SET
+      mastery=CASE WHEN $2::boolean THEN LEAST(100, GREATEST(0, mastery * 0.65 + $3::real * 0.35)) ELSE $3::real END,
+      evidence_count=evidence_count+1,
+      misconception=CASE WHEN $3>=85 AND mastery>=70 THEN NULL ELSE COALESCE($4,misconception) END,
+      due_at=now() + ($5::integer * interval '1 day'),
+      mastery_status=$6,
+      mastery_cycle=$7,
+      verification_due_at=CASE WHEN $8 THEN now() + ($9::integer * interval '1 day') ELSE verification_due_at END,
+      updated_at=now()
+    WHERE id=$1`,
+    [conceptId, current.assessed, score, misconception ?? null, score >= 85 ? 7 : score >= 65 ? 3 : 1, status, cycle,
+      reviewInterval !== undefined, reviewInterval ?? null],
   );
 }
 
@@ -104,8 +236,6 @@ const quizState = z.object({
   correctIndex: z.number().int().optional(),
   canHint: z.boolean().optional(),
 });
-
-const quizOutcomeSchema = z.enum(['independent', 'supported', 'partial', 'incorrect', 'revealed', 'skipped']);
 
 async function lockedArtifact(db: Database, id: string, userId: string) {
   const { rows: [artifact] } = await db.query<Artifact & { projectId: string | null; temporary: boolean }>(`
@@ -291,7 +421,7 @@ learningRoutes.post('/artifacts/:id/review', async (req, res) => {
       `UPDATE artifacts SET state=jsonb_set(state, '{schedule}', COALESCE(state->'schedule','{}'::jsonb) || $3::jsonb),updated_at=now() WHERE id=$1 AND user_id=$2`,
       [id, user.id, JSON.stringify({ [cardIndex]: { dueAt: schedule.dueAt, interval: schedule.interval } })],
     );
-    if (card.concept && !artifact.temporary && user.settings.memoryEnabled !== false) {
+    if (card.concept && !artifact.temporary && user.settings.memoryEnabled !== false && await learningMemoryEnabled(db, user.id)) {
       const score = { again: 20, hard: 50, good: 75, easy: 90 }[rating];
       await recordAssessment(db, user.id, artifact.projectId, 'card', id, { concept: card.concept, score });
     }
@@ -310,6 +440,7 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
     if (item.type !== 'quiz') throw new HttpError(404, 'Quiz question not found.');
     const state = quizState.parse(artifact.state);
     if (state.done) return publicArtifact(artifact);
+    const adaptive = adaptiveCheckpointSchema.safeParse(artifact.state.adaptive).data;
 
     const hints = (item.hints?.length ? item.hints : item.hint ? [item.hint] : []);
     state.canHint = state.hintCount < Math.max(1, hints.length);
@@ -344,7 +475,7 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
       state.answer = answer;
       state.attempts += 1;
       state.correct = answer === item.correctIndex;
-      if (state.correct || state.attempts >= 3) {
+      if (state.correct || state.attempts >= (adaptive ? adaptiveAttemptsFor(adaptive.purpose) : 3)) {
         state.done = true;
         state.correctIndex = item.correctIndex;
         state.feedback = item.explanation ?? (state.correct ? 'Correct.' : 'The correct answer is highlighted.');
@@ -355,18 +486,29 @@ learningRoutes.post('/artifacts/:id/quiz', async (req, res) => {
     }
 
     const usedSupport = state.hintCount > 0 || state.attempts > 1;
-    const quizOutcome = state.done && quizRunSchema.safeParse(artifact.state.quizRun).success
-      ? action === 'reveal' ? 'revealed' : action === 'skip' ? 'skipped' : completedQuizOutcome(score ?? 0, usedSupport)
+    const assessedOutcome = score === undefined ? undefined : completedQuizOutcome(score, usedSupport);
+    const quizOutcome = state.done && (adaptive || quizRunSchema.safeParse(artifact.state.quizRun).success)
+      ? action === 'reveal' ? 'revealed' : action === 'skip' ? 'skipped' : assessedOutcome
       : undefined;
     const { rows: [saved] } = await db.query<Artifact>(
       `UPDATE artifacts SET state=$3,updated_at=now() WHERE id=$1 AND user_id=$2 RETURNING ${artifactFields}`,
       [id, user.id, { ...artifact.state, ...state, feedback: state.feedback, ...(quizOutcome ? { quizOutcome } : {}) }],
     );
-    if (item.concept && score !== undefined && !artifact.temporary && user.settings.memoryEnabled !== false) {
+    const concept = item.concept ?? (adaptive ? item.title : undefined);
+    if (concept && score !== undefined && assessedOutcome && !artifact.temporary && user.settings.memoryEnabled !== false
+      && await learningMemoryEnabled(db, user.id)) {
       await recordAssessment(db, user.id, artifact.projectId, 'quiz', id, {
-        concept: item.concept,
+        concept,
         score: quizMasteryScore(score, usedSupport),
-        misconception: score < 60 && answer !== undefined ? ('Selected ' + item.options[answer]).slice(0, 380) : undefined,
+        misconception: !adaptive && score < 60 && answer !== undefined ? ('Selected ' + item.options[answer]).slice(0, 380) : undefined,
+      }, {
+        conceptId: adaptive?.conceptId,
+        purpose: adaptive?.purpose ?? 'practice',
+        outcome: assessedOutcome,
+        hintCount: state.hintCount,
+        attempts: state.attempts,
+        question: item.question,
+        verificationDueAt: adaptive?.verificationDueAt,
       });
     }
     return publicArtifact(saved);
@@ -422,7 +564,7 @@ learningRoutes.get('/knowledge/:id/evidence', async (req, res) => {
   const { rows: [knowledge] } = await pool.query(`SELECT ${knowledgeFields} FROM concepts WHERE id=$1 AND user_id=$2`, [id, user.id]);
   if (!knowledge) throw new HttpError(404, 'Concept not found.');
   const { rows: evidence } = await pool.query(
-    'SELECT source_type AS "sourceType",source_id AS "sourceId",score,misconception,created_at AS "createdAt" FROM concept_evidence WHERE concept_id=$1 ORDER BY created_at DESC LIMIT 100',
+    `SELECT ${evidenceFields} FROM concept_evidence WHERE concept_id=$1 ORDER BY created_at DESC LIMIT 100`,
     [id],
   );
   res.json({ knowledge, evidence });

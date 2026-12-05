@@ -80,5 +80,8 @@ function resourceFields(table: 'materials' | 'notes', details: string) {
 }
 export const materialFields = resourceFields('materials', 'name,mime_type AS "mimeType",created_at AS "createdAt"');
 export const noteFields = resourceFields('notes', 'title,content,updated_at AS "updatedAt"');
-export const knowledgeFields = 'id,project_id AS "projectId",concept,mastery,evidence_count AS "evidenceCount",misconception,due_at AS "dueAt"';
+export const knowledgeFields = `id,project_id AS "projectId",concept,mastery,evidence_count AS "evidenceCount",
+  misconception,due_at AS "dueAt",mastery_status AS "masteryStatus",verification_due_at AS "verificationDueAt"`;
+export const evidenceFields = `source_type AS "sourceType",source_id AS "sourceId",score,misconception,
+  created_at AS "createdAt",purpose,outcome,hint_count AS "hintCount",attempts,missed_criterion AS "missedCriterion"`;
 export const reviewFields = 'artifact_id AS "artifactId",card_index AS "cardIndex",due_at AS "dueAt",interval_days AS interval,last_rating AS "lastRating",repetitions';

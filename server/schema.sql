@@ -143,13 +143,21 @@ CREATE TABLE IF NOT EXISTS concepts (
   concept text NOT NULL,
   normalized text NOT NULL,
   mastery real NOT NULL CHECK (mastery BETWEEN 0 AND 100),
-  evidence_count integer NOT NULL DEFAULT 1,
+  evidence_count integer NOT NULL DEFAULT 0,
   misconception text,
-  due_at timestamptz NOT NULL,
+  due_at timestamptz,
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE NULLS NOT DISTINCT (user_id, project_id, normalized),
   FOREIGN KEY (project_id, user_id) REFERENCES projects(id, user_id) ON DELETE CASCADE
 );
+ALTER TABLE concepts ALTER COLUMN evidence_count SET DEFAULT 0;
+ALTER TABLE concepts ALTER COLUMN due_at DROP NOT NULL;
+ALTER TABLE concepts ADD COLUMN IF NOT EXISTS mastery_status text NOT NULL DEFAULT 'unassessed'
+  CHECK (mastery_status IN ('unassessed', 'practicing', 'provisional', 'verified'));
+ALTER TABLE concepts ADD COLUMN IF NOT EXISTS verification_due_at timestamptz;
+ALTER TABLE concepts ADD COLUMN IF NOT EXISTS mastery_cycle integer NOT NULL DEFAULT 0 CHECK (mastery_cycle >= 0);
+CREATE INDEX IF NOT EXISTS concepts_verification_due ON concepts(user_id, verification_due_at)
+  WHERE verification_due_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS concept_evidence (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -160,7 +168,18 @@ CREATE TABLE IF NOT EXISTS concept_evidence (
   misconception text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS purpose text
+  CHECK (purpose IN ('diagnostic', 'practice', 'transfer', 'delayed'));
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS outcome text
+  CHECK (outcome IN ('independent', 'supported', 'partial', 'incorrect'));
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS hint_count integer CHECK (hint_count >= 0);
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS attempts integer CHECK (attempts >= 1);
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS item_key text;
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS missed_criterion text;
+ALTER TABLE concept_evidence ADD COLUMN IF NOT EXISTS mastery_cycle integer CHECK (mastery_cycle >= 0);
 CREATE INDEX IF NOT EXISTS concept_evidence_concept_time ON concept_evidence(concept_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS concept_evidence_assessed_item ON concept_evidence(source_id)
+  WHERE source_type='quiz' AND purpose IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS card_reviews (
   artifact_id uuid NOT NULL,
@@ -404,7 +423,7 @@ BEGIN
     ('materials', ARRAY['name', 'mime_type', 'content', 'upload_request_hash']),
     ('notes', ARRAY['title', 'content']),
     ('concepts', ARRAY['concept', 'normalized', 'misconception']),
-    ('concept_evidence', ARRAY['source_type', 'misconception']),
+    ('concept_evidence', ARRAY['source_type', 'misconception', 'purpose', 'outcome', 'item_key', 'missed_criterion']),
     ('card_reviews', ARRAY['last_rating']),
     ('generation_locks', ARRAY[]::text[]),
     ('conversation_turns', ARRAY['request_hash', 'result'])

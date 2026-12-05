@@ -24,7 +24,11 @@ export interface Message {
 export interface Artifact { id: string; sessionId: string; messageId: string; component: Component; state: Record<string, unknown>; stateVersion: number; updatedAt: string }
 export interface Material { id: string; sessionId: string | null; projectId: string | null; name: string; mimeType: string; createdAt: string; content?: string }
 export interface Note { id: string; sessionId: string | null; projectId: string | null; title: string; content: string; updatedAt: string }
-export interface Knowledge { id: string; projectId: string | null; concept: string; mastery: number; evidenceCount: number; misconception: string | null; dueAt: string | null }
+export interface Knowledge {
+  id: string; projectId: string | null; concept: string; mastery: number; evidenceCount: number; misconception: string | null; dueAt: string | null
+  masteryStatus?: 'unassessed' | 'practicing' | 'provisional' | 'verified'
+  verificationDueAt?: string | null
+}
 export interface Review { artifactId: string; cardIndex: number; dueAt: string; lastRating: string; repetitions: number }
 export interface Workspace {
   user: User; settings: Settings; projects: Project[]; sessions: Session[]; artifacts: Artifact[]

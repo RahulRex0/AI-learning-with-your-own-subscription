@@ -18,13 +18,15 @@ Study AI uses Next.js, React, and TypeScript, with an Express API and PostgreSQL
 
 Projects group conversations, study materials, notes, and topic mastery. The workspace can display flashcards, roadmaps, quizzes, citation lists, concept maps, and adjustable graphs and simulations alongside the conversation.
 
+Start Adaptive Study with a goal such as “Teach me to find the shortest path in an unweighted graph.” The tutor starts with a short check, then adjusts the next step based on your answer and the help you used. You can also ask directly for an explanation.
+
 Use **Quiz options** in the composer to set the difficulty, question type, and length before starting a quiz. When a fixed-length quiz ends, open **View quiz results** for a breakdown of independent answers, assisted answers, partial answers, incorrect answers, and reveals. Quiz results are available when you reopen the final question.
 
 In browsers that support on-device speech recognition, the microphone in the composer adds dictated text to your draft. Your browser may ask to prepare a local language pack or allow microphone access. Review your draft before sending it.
 
 Use the pencil on a learner message or the retry icon on a tutor reply to branch from that point in the conversation. The branch opens with earlier turns and a prompt ready to send. Turn on **Temporary** before sending the first message to keep a session in history without using or updating the shared learning memory. Temporary decks stay out of the workspace revision queue.
 
-In **Revision queue**, open a concept under **Knowledge progress** to see the assessments behind its mastery estimate, edit its learning note, or start targeted practice. **Settings → Learning** includes explanation length and a due-only default for flashcard decks.
+In **Revision queue**, open a concept under **Knowledge progress** to see which assessments you answered independently, edit its learning note, or start targeted practice. Two independent answers on different questions, including an application in a new situation, schedule a retention check. Start it under **Due retention checks** when it’s ready. Flashcard ratings schedule recall for individual cards. **Settings → Learning** includes explanation length and a due-only default for flashcard decks.
 
 ## Run locally
 
