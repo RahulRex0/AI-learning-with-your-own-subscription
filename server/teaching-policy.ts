@@ -1,4 +1,5 @@
 import { z } from 'zod';
+export { requestsWalkthrough } from '../shared/study-intent.js';
 import type { QuizOptions, QuizOutcome } from '../shared/quiz.js';
 
 export const teachingPurposeSchema = z.enum(['diagnostic', 'practice', 'transfer', 'delayed']);
@@ -22,15 +23,28 @@ export function adaptiveAttemptsFor(purpose: TeachingPurpose) {
 }
 
 export interface TeachingAction {
-  kind: 'diagnose' | 'hint' | 'worked_example' | 'independent_practice' | 'transfer' | 'delayed' | 'progress';
+  kind: 'adaptive_lesson' | 'lesson' | 'walkthrough' | 'diagnose' | 'hint' | 'worked_example' | 'independent_practice' | 'transfer' | 'delayed' | 'progress';
   skill?: { id?: string; concept: string };
   goal?: string;
   priorConcept?: string;
   priorQuestion?: string;
+  expectedAnswer?: string;
   previousQuestions?: string[];
   misconception?: string;
   missedCriterion?: string;
   verificationDueAt?: string;
+}
+
+export interface StudyPlanContext {
+  title: string;
+  currentStep?: { title: string; concept?: string; description: string };
+  upcomingSteps: string[];
+  completed: number;
+  total: number;
+}
+
+export function isFocusedLessonRequest(content: string) {
+  return /^(?:please\s+)?(?:teach|tutor)\s+me\s+(?:(?:how\s+)?to\s+)?(?:calculate|compute|evaluate|work out|solve (?:this|the following))\b/iu.test(content.trim());
 }
 
 interface CompletedCheckpoint {
@@ -84,7 +98,8 @@ export function startsAdaptiveQuiz(content: string) {
 
 export function startsGuidedStudy(content: string) {
   const request = content.trim().split(/\r?\n\s*\r?\n/u, 1)[0];
+  if (/^(?:please\s+)?(?:teach|tutor)\s+me\b/iu.test(request)) return true;
   if (/\b(?:flashcards?|quiz me|test me|roadmap|study plan|worked (?:example|solution)|step.by.step solution|walk me through|show (?:me )?(?:the |your )?(?:calculation|derivation))\b|\.(?:pdf|txt|md|docx?|pptx?|epub)(?:[.?!\s]|$)/iu.test(request)) return false;
   if (/^(?:please\s+)?review\s+(?:my|this|the following)\s+(?:answer|solution|reasoning|code|draft|work)\b/iu.test(request)) return false;
-  return /^(?:please\s+)?(?:(?:i (?:want|need|would like) to|help me|let me|let's)\s+)?(?:learn|study|master|prepare for|revise|review)\s+|^(?:please\s+)?(?:teach|tutor)\s+me\s+(?:(?:how|about|to)\s+)?\S/iu.test(request);
+  return /^(?:please\s+)?(?:(?:i (?:want|need|would like) to|help me|let me|let's)\s+)?(?:learn|study|master|prepare for|revise|review)\s+/iu.test(request);
 }

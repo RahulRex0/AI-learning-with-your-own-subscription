@@ -71,6 +71,16 @@ const questions = [
   { question: 'Which Python list method adds one element to the end?', options: ['append()', 'sort()', 'pop()'], explanation: 'append adds one element at the end.' },
   { question: 'Which Python expression gives the size of a list?', options: ['len(items)', 'items[0]', 'items.pop()'], explanation: 'len returns the number of elements.' },
 ];
+const binarySearchQuestion = 'What happens to the search range at each step?';
+const binarySearchPlan = {
+  type: 'roadmap',
+  title: 'Binary search study plan',
+  steps: [
+    { title: 'Pick the middle value', description: 'Use the middle value to rule out half of a sorted list.', concept: 'Binary search', minutes: 5 },
+    { title: 'Find when an answer is missing', description: 'Stop when there are no positions left to check.', concept: 'Missing targets', prerequisites: ['Pick the middle value'], minutes: 5 },
+    { title: 'Write the loop', description: 'Turn the steps into a loop that checks a shrinking range.', concept: 'Binary search loop', prerequisites: ['Find when an answer is missing'], minutes: 10 },
+  ],
+};
 const failedRequests = new Set();
 const upstream = createServer(async (request, response) => {
   try {
@@ -81,7 +91,7 @@ const upstream = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     const { messages } = JSON.parse(body);
-    const { learnerRequest, operation, quizTopic, recentQuizQuestions, teachingAction, quizSubmission } = JSON.parse(messages.at(-1).content);
+    const { learnerRequest, operation, quizTopic, recentQuizQuestions, teachingAction, quizSubmission, studyPlan } = JSON.parse(messages.at(-1).content);
     const previous = messages.map(message => message.content).join(' ');
     if (learnerRequest.startsWith('Retry browser fixture') && !failedRequests.has(learnerRequest)) {
       failedRequests.add(learnerRequest);
@@ -106,11 +116,52 @@ const upstream = createServer(async (request, response) => {
       reply = { text: 'Here are your four flashcards.', activity: 'reviewing', components: [{ type: 'flashcards', title: 'Python list flashcards', cards }] };
     } else if (quizSubmission?.concept === 'Binary search') {
       reply = { text: 'That describes how each lookup reduces the possible positions.', activity: 'assessing', components: [], assessment: { outcome: 'correct' } };
-    } else if (learnerRequest === 'Teach me binary search' || teachingAction?.concept === 'Binary search') {
+    } else if (teachingAction?.kind === 'adaptive_lesson' && learnerRequest === 'Teach me binary search') {
+      reply = { ...reply, text: [
+        'Binary search finds a value in a sorted list. Pick the middle value and use it to decide which half to search next.',
+        'In [2, 4, 6, 8, 10], suppose we want 8. The middle value is 6, so we can drop 6 and every value to its left. With two values left, check the first one, 8. We found the target.',
+      ].join('\n\n'), components: [binarySearchPlan] };
+    } else if (['Teach me another binary search example.', 'Teach me one more binary search example.'].includes(learnerRequest)) {
+      if (teachingAction?.kind !== 'lesson' || studyPlan?.currentStep?.title !== binarySearchPlan.steps[0].title) {
+        throw new Error('Follow-up lessons must use the existing plan.');
+      }
+      const first = learnerRequest.startsWith('Teach me another');
+      reply = { ...reply, text: first
+        ? 'Here is another example. Look for 3 in [1, 3, 5]. The middle value is 3, so you are done.'
+        : 'Here is one more example. Look for 1 in [1, 3, 5]. The middle value is too high, so look to the left and find 1.' };
+    } else if (learnerRequest === 'Create 3 flashcards about what you just taught me.') {
+      if (studyPlan?.currentStep?.title !== binarySearchPlan.steps[0].title) {
+        throw new Error('Flashcards must use the existing plan.');
+      }
+      reply = { text: 'Here are three flashcards about binary search.', activity: 'reviewing', components: [{
+        type: 'flashcards', title: 'Binary search flashcards', cards: [
+          { front: 'Where do you check first?', back: 'The middle of the part of the list you are looking through.' },
+          { front: 'What if the middle value is too high?', back: 'Check the half to its left.' },
+          { front: 'What if the middle value is the one you want?', back: 'Stop. You found it.' },
+        ],
+      }] };
+    } else if (learnerRequest === 'Teach me the current step.') {
+      if (teachingAction?.kind !== 'lesson' || studyPlan?.title !== binarySearchPlan.title
+        || studyPlan.currentStep?.title !== binarySearchPlan.steps[1].title || studyPlan.completed !== 1 || studyPlan.total !== 3) {
+        throw new Error('Teaching the current step requires the saved study plan and its updated progress.');
+      }
+      reply = { ...reply, text: 'Stop looking when there are no positions left. If you search for 7 in [2, 4, 6], each comparison leaves fewer choices. Once the range is empty, you know 7 is missing.' };
+    } else if (teachingAction?.kind === 'walkthrough'
+      && ['I don’t know how', 'I dont remember how to write the code for this'].includes(learnerRequest)) {
+      if (!teachingAction.priorQuestion?.includes(binarySearchQuestion)) {
+        throw new Error('The walkthrough fixture needs the active binary search question.');
+      }
+      reply = { ...reply, text: [
+        'Step 1: Start with the full search range. To find 12 in [3, 6, 9, 12, 15], all five positions are candidates.',
+        'Step 2: Compare the middle value with the target. The middle is 9, so 12 can only appear to its right.',
+        'Step 3: Keep only the half that can contain the target. Only [12, 15] remains, so the search range shrank from five positions to two. Each comparison leaves at most half as many positions.',
+      ].join('\n\n') };
+    } else if (['Give me a practice question', 'Give me a practice question based on what you just taught me.', 'Quiz me on binary search'].includes(learnerRequest)
+      || teachingAction?.concept === 'Binary search') {
       const transfer = teachingAction?.kind === 'transfer';
       reply = { text: 'Try this question about binary search.', activity: 'assessing', components: [{
         type: 'quiz', title: 'Binary search activity', concept: 'Binary search', options: [],
-        question: transfer ? 'How would you use binary search to find an unused seat number?' : 'What happens to the search range at each step?',
+        question: transfer ? 'How would you use binary search to find an unused seat number?' : binarySearchQuestion,
         explanation: transfer ? 'Keep the half that can contain the first unused number, then repeat.' : 'The remaining search range is halved.',
         hints: ['Think about what the comparison tells you.'],
       }] };

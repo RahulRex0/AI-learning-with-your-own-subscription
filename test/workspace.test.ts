@@ -88,6 +88,17 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
   const repeatRetention = 'A robot crosses links of equal length. How should it find the fewest crossings to a charging station?';
   const teachingRubric = 'Use a FIFO queue to explore vertices in increasing distance from the source.';
   const teachingSourceQuote = 'Breadth-first search finds shortest paths when all edges have equal cost.';
+  const forceCalculation = 'Teach me how to calculate force for a 2 kg cart accelerating at 3 m/s². Show the calculation.';
+  const graphLesson = 'In this map, every connection counts as one step. For example, a direct route from A to B takes one step. A route through C takes two steps, so the direct route is shorter.';
+  const graphPlan = {
+    type: 'roadmap',
+    title: 'Find the shortest route',
+    steps: [
+      { title: 'Count the connections', concept: 'Unweighted graphs', description: 'Count each connection as one step.' },
+      { title: 'Search one layer at a time', concept: teachingConcept, description: 'Visit places one step away before places two steps away.' },
+      { title: 'Write the search in code', concept: 'Breadth-first search', description: 'Keep a list of places still to visit.' },
+    ],
+  };
   let configuredIndex = 0;
   // This upstream is a test fixture for transport and persistence, never a tutor implementation.
   const upstream = await serve(async (request, response) => {
@@ -142,6 +153,8 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const nextWritten = continuing && operation.includes('Ask for a short written answer.');
     const grading = Boolean(quizSubmission);
     const missedShortestPath = quizSubmission?.adaptive && quizSubmission.answer.startsWith('Use a stack');
+    const materialEvidence = studyExcerpts?.[0]?.excerpt.includes(teachingSourceQuote)
+      ? [{ id: studyExcerpts[0].id, quote: teachingSourceQuote }] : undefined;
     const reply = JSON.stringify(quizSubmission?.adaptive ? {
       text: teachingRubric,
       activity: missedShortestPath ? 'correcting' : 'assessing',
@@ -152,13 +165,22 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
         missedCriterion: 'Account for the order in which nodes are first visited.',
         targetedHint: 'Compare the lengths of the routes before deciding which order to explore.',
       } : { outcome: 'correct' },
+    } : teachingAction?.kind === 'adaptive_lesson' ? {
+      text: graphLesson,
+      activity: 'learning',
+      components: [graphPlan],
+      materialEvidence,
+    } : teachingAction?.kind === 'lesson' ? {
+      text: learnerRequest === forceCalculation ? 'Multiply the mass by the acceleration to get 6 N.' : graphLesson,
+      activity: 'learning',
+      components: [],
+      materialEvidence,
     } : teachingAction ? {
       text: teachingAction.kind === 'worked_example'
         ? 'Consider a room with a direct exit and a hallway that reaches the same exit after two doors. Count the doors along each route first.'
         : 'Try a fresh problem.',
       activity: 'practicing',
-      ...(studyExcerpts?.[0]?.excerpt.includes(teachingSourceQuote) &&
-        { materialEvidence: [{ id: studyExcerpts[0].id, quote: teachingSourceQuote }] }),
+      materialEvidence,
       components: [{
         type: 'quiz', title: 'Graph paths', concept: teachingConcept,
         question: teachingAction.kind === 'delayed' && recentQuizQuestions.includes(teachingQuestions.delayed)
@@ -166,8 +188,16 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
         options: [],
         explanation: teachingRubric, hints: ['Think about how many moves each visited room is from the start.'],
       }],
-    } : learnerRequest === 'Teach me how to calculate force for a 2 kg cart accelerating at 3 m/s². Show the calculation.' ? {
-      text: 'Multiply the mass by the acceleration to get 6 N.', activity: 'learning', components: [],
+    } : learnerRequest === 'Make 2 flashcards for the current step.' ? {
+      text: 'Here are two cards to review the current step.',
+      activity: 'reviewing',
+      components: [{
+        type: 'flashcards', title: 'Searching one layer at a time',
+        cards: [
+          { front: 'Which places do you check first?', back: 'The places one step away.' },
+          { front: 'When do you check places two steps away?', back: 'After every place one step away.' },
+        ],
+      }],
     } : learnerRequest === 'Explain what an unweighted edge means.' || learnerRequest.startsWith('Review my answer') ? {
       text: 'Every edge counts as one step.', activity: 'learning', components: [],
     } : grading ? {
@@ -652,17 +682,58 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       assert.equal(envelope.teachingAction?.kind, action);
       return { event, envelope };
     }
-    const { event: calculation } = await guidedTurn(guidedPath, {
-      content: 'Teach me how to calculate force for a 2 kg cart accelerating at 3 m/s². Show the calculation.',
-    });
+    const { event: calculation } = await guidedTurn(guidedPath, { content: forceCalculation }, 'lesson');
     assert.equal(calculation.assistantMessage.interactionIntent, 'worked_example');
+    assert.match(calculation.assistantMessage.content, /6 N/);
     assert.equal(calculation.artifacts.length, 0);
     const { event: directFeedback } = await guidedTurn(guidedPath, { content: 'Review my answer: Each edge counts as one step.' });
     assert.equal(directFeedback.assistantMessage.interactionIntent, 'explain');
     assert.equal(directFeedback.artifacts.length, 0);
-    const { event: diagnostic } = await guidedTurn(guidedPath, {
+    const { event: lesson } = await guidedTurn(guidedPath, {
       content: 'Teach me to find shortest paths in unweighted graphs.', sourceMode: 'materials',
+    }, 'adaptive_lesson');
+    assert.equal(lesson.assistantMessage.activity, 'learning');
+    assert.match(lesson.assistantMessage.content, /direct route from A to B takes one step/);
+    assert.equal(lesson.artifacts.length, 1);
+    const plan = lesson.artifacts[0];
+    assert.deepEqual(plan.component, graphPlan);
+    assert.equal(plan.state.adaptivePlan, true);
+
+    const { event: continuation, envelope: firstPlanContext } = await guidedTurn(guidedPath, {
+      content: 'Continue',
+    }, 'lesson');
+    assert.equal(continuation.artifacts.length, 0);
+    assert.equal(firstPlanContext.studyPlan.title, graphPlan.title);
+    assert.equal(firstPlanContext.studyPlan.currentStep.title, graphPlan.steps[0].title);
+    assert.equal(firstPlanContext.studyPlan.completed, 0);
+
+    await guided.json('/artifacts/' + plan.id, 200, 'PATCH', {
+      state: { completed: [0] }, stateVersion: plan.stateVersion,
+    });
+    const { event: personalLesson, envelope: personalContext } = await guidedTurn(guidedPath, {
+      mode: 'personal', content: 'Explain what an unweighted edge means.',
+    });
+    assert.equal(personalLesson.session.mode, 'personal');
+    assert.equal(personalLesson.artifacts.length, 0);
+    assert.equal(personalContext.studyPlan.currentStep.title, graphPlan.steps[1].title);
+    assert.equal(personalContext.studyPlan.completed, 1);
+    assert.equal(personalContext.studyPlan.total, graphPlan.steps.length);
+    const persistedPlan = (await guided.json('/sessions/' + guidedSession.id)).artifacts
+      .filter((artifact: { state: { adaptivePlan?: boolean } }) => artifact.state.adaptivePlan);
+    assert.equal(persistedPlan.length, 1);
+    assert.equal(persistedPlan[0].id, plan.id);
+
+    const { event: flashcards, envelope: flashcardsContext } = await guidedTurn(guidedPath, {
+      mode: 'flashcards', content: 'Make 2 flashcards for the current step.',
+    });
+    assert.equal(flashcards.session.mode, 'flashcards');
+    assert.deepEqual(flashcardsContext.studyPlan, personalContext.studyPlan);
+    assert.deepEqual(flashcards.artifacts.map((artifact: { component: { type: string } }) => artifact.component.type), ['flashcards']);
+
+    const { event: diagnostic, envelope: practiceContext } = await guidedTurn(guidedPath, {
+      mode: 'adaptive', content: 'Give me a practice question.', sourceMode: 'materials',
     }, 'diagnose');
+    assert.deepEqual(practiceContext.studyPlan, personalContext.studyPlan);
     const diagnosticItem = diagnostic.artifacts[0];
     const skillId = diagnosticItem.state.adaptive.conceptId;
     assert.ok(skillId);

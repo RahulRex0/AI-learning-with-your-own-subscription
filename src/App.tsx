@@ -2,7 +2,7 @@
 
 import {
   ArrowDown, ArrowUpRight, BookOpen, ChevronDown, ChevronRight, Clock3, Download, Ellipsis, FileText, Folder, History,
-  Keyboard, Layers, LibraryBig, Menu, MessageCircle, NotebookPen, PanelLeft, PanelRight, Pencil, Plus, RotateCcw, Settings2, Square, Target, X,
+  Keyboard, Layers, LibraryBig, Menu, MessageCircle, NotebookPen, PanelLeft, PanelRight, Pencil, Plus, RotateCcw, Route, Settings2, Square, Target, X,
 } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
@@ -12,6 +12,7 @@ import remarkMath from 'remark-math'
 import { learnerMessageLimit, type Mode, type ProviderSelection } from '../shared/protocol'
 import { artifactRevision, type ArtifactEdit } from '../shared/artifact-edit'
 import { flashcardOffer } from '../shared/flashcards'
+import { requestsWalkthrough } from '../shared/study-intent'
 import { defaultQuizOptions, type QuizOptions, type QuizSummary } from '../shared/quiz'
 import { isStudyFile, studyFileFormat, studyFileTypes } from '../shared/uploads'
 import { api, encodeFile, HttpResponseError, stopTurn, streamMessage, TurnResponseError, turnStatus, type Artifact, type Knowledge, type Material, type Message, type Note, type Project, type Review, type SentMessage, type Session, type SessionDetail, type Settings, type Workspace } from './api'
@@ -19,7 +20,7 @@ import { artifactStatePatch, ArtifactStateQueue, saveArtifactState, type Artifac
 import { Composer } from './Composer'
 import { ReplyProgress, type ReplyPhase } from './ReplyProgress'
 import { Dialog } from './Dialog'
-import { adaptiveCheckPurpose, ArtifactCard, LearningWorkspace, type WorkspaceAction, type WorkspaceArtifact } from './LearningWorkspace'
+import { adaptiveCheckPurpose, ArtifactCard, LearningWorkspace, roadmapCurrentStep, type WorkspaceAction, type WorkspaceArtifact } from './LearningWorkspace'
 import { Library } from './Library'
 import { KnowledgeEvidence } from './KnowledgeEvidence'
 import { Preferences, type PreferencesTab } from './Preferences'
@@ -34,12 +35,18 @@ type View = 'study' | 'library' | 'reviews' | 'history' | 'project'
 type Modal = 'settings' | 'project' | 'manage-project' | 'session' | 'note' | 'knowledge' | 'activity' | 'branch' | 'plan-approval' | null
 type BranchOperation = 'edit' | 'retry'
 type NoteStudyMode = 'personal' | 'flashcards' | 'quiz'
+type LessonReview = 'flashcards' | 'quiz'
 type SessionActivity =
+  | { type: 'lesson-review'; kind: LessonReview; messageId: string }
   | { type: 'quiz-next'; artifactId: string }
   | { type: 'quiz-answer'; artifactId: string; answer: string }
   | { type: 'flashcards'; message: Message }
 const toArtifact = (item: Artifact): WorkspaceArtifact => ({ id: item.id, data: item.component, state: item.state })
 const retentionPrompt = (concept: Knowledge) => `Check what I remember about ${concept.concept}.`
+const lessonReviewPrompts = {
+  flashcards: 'Create 3 flashcards about what you just taught me.',
+  quiz: 'Give me a practice question based on what you just taught me.',
+}
 
 function savedQuiz(detail: SessionDetail) {
   const quizzes = detail.artifacts.filter(item => item.component.type === 'quiz' &&
@@ -47,6 +54,23 @@ function savedQuiz(detail: SessionDetail) {
   const ids = new Set(quizzes.map(item => item.messageId))
   const latest = detail.messages.findLast(item => ids.has(item.id))
   return latest && quizzes.find(item => item.messageId === latest.id)
+}
+
+function planLessonReview(detail: SessionDetail, planStart: number): { messageId: string; kind: LessonReview } | undefined {
+  const latest = detail.messages.findLast(message => message.role === 'assistant')
+  if (latest?.activity !== 'learning') return
+  const userRequests = new Map(detail.messages.filter(message => message.role === 'user')
+    .map(message => [message.createdAt, message.content]))
+  const practiceReplies = new Set(detail.artifacts.filter(item => item.component.type === 'quiz' || item.component.type === 'flashcards')
+    .map(item => item.messageId))
+  const lessons = detail.messages.slice(planStart).filter((message, index, messages) => {
+    if (message.role !== 'assistant' || message.activity !== 'learning' || practiceReplies.has(message.id)) return false
+    const previous = messages[index - 1]
+    const request = userRequests.get(message.createdAt) ?? (previous?.role === 'user' ? previous.content : '')
+    return !requestsWalkthrough(request)
+  })
+  if (lessons.at(-1)?.id !== latest.id || lessons.length % 2 === 0) return
+  return { messageId: latest.id, kind: lessons.length % 4 === 1 ? 'quiz' : 'flashcards' }
 }
 
 function BrandMark({ size = 18 }: { size?: number }) {
@@ -170,6 +194,14 @@ export function App() {
     artifact = { ...artifact, state: { ...artifact.state, revealed: false, ...(canOpenSelectedCard && { index: selectedArtifact.cardIndex }) } }
   }
   const artifactIssue = artifact && artifactQueue.issue(artifact.id)
+  const plan = session?.artifacts.find(item => item.component.type === 'roadmap' && item.state.adaptivePlan === true)
+  const savedPlan = plan && (artifactQueue.displayed(plan.id) ?? plan)
+  const currentPlanStep = savedPlan?.component.type === 'roadmap'
+    ? savedPlan.component.steps[roadmapCurrentStep(savedPlan.component.steps, savedPlan.state.completed)]
+    : undefined
+  const planStart = session?.messages.findIndex(item => item.id === plan?.messageId) ?? -1
+  const lessonReview = mode === 'adaptive' && session && planStart >= 0 && !session.session.archived
+    ? planLessonReview(session, planStart) : undefined
   const scopedProjectId = view === 'project' ? viewProjectId
     : view === 'study' ? (session ? session.session.projectId ?? undefined : projectId) : undefined
   const project = data?.projects.find(item => item.id === scopedProjectId)
@@ -417,7 +449,7 @@ export function App() {
     if (latest) setSession(latest)
     else setSession(previous => previous?.session.id === sessionId ? completed.reduce((detail, { result }) => mergeTurn(detail, result), previous) : previous)
     const last = completed.at(-1)?.result
-    const artifactResult = last?.answeredQuiz ?? last?.continuedQuiz ?? last?.artifacts[0]
+    const artifactResult = last?.answeredQuiz ?? last?.continuedQuiz ?? last?.artifacts.find(item => item.state.adaptivePlan !== true)
     if (artifactResult && window.matchMedia('(min-width: 841px)').matches) {
       setArtifact(toArtifact(latest?.artifacts.find(item => item.id === artifactResult.id) ?? artifactResult))
       setPane(true)
@@ -592,10 +624,13 @@ export function App() {
     const controller = new AbortController()
     sending.current = controller
     loadingSession.current++
+    const action = activity?.action
+    const activityMode = action?.type === 'lesson-review' ? action.kind
+      : action?.type === 'flashcards' ? 'flashcards' : action ? 'quiz' : undefined
     setReplyPhase('preparing')
     setIssue('')
     setTurnNotice('')
-    setPending({ content, mode: activity ? activity.action.type === 'flashcards' ? 'flashcards' : 'quiz' : mode })
+    setPending({ content, mode: activityMode ?? mode })
     setDelta('')
     setReasoningSummary('')
     let active = activity?.detail ?? session
@@ -617,6 +652,9 @@ export function App() {
         putSessionInUrl(created.id)
       }
       const activeId = active.session.id
+      if (plan?.sessionId === activeId && savedPlan?.state.completed !== plan.state.completed) {
+        await artifactQueue.finish(plan.id)
+      }
       let submittedDraft = { ...composerDraft, parentSessionId: undefined, temporary: false }
       const filesToUpload = activity ? [] : files
       if (controller.signal.aborted) return
@@ -640,6 +678,7 @@ export function App() {
         content, provider: requestProvider, consent: permitted, ...planConnection,
         ...(activity.action.type === 'quiz-next' ? { continueQuizId: activity.action.artifactId } : {}),
         ...(activity.action.type === 'quiz-answer' ? { answerQuizId: activity.action.artifactId } : {}),
+        ...(activity.action.type === 'lesson-review' ? { mode: 'adaptive' } : {}),
       } : {
         content, mode, provider: requestProvider, search, searchQuery: search ? searchQuery : undefined, consent: permitted, materialIds, ...planConnection,
         sourceMode: sourcesOnly ? 'materials' : 'mixed',
@@ -648,7 +687,8 @@ export function App() {
       }
       const { consent: _permission, ...publicPayload } = payload
       const identity = { ...publicPayload, provider: publicProvider(requestProvider),
-        sourceMessageId: activity?.action.type === 'flashcards' ? activity.action.message.id : undefined }
+        sourceMessageId: action?.type === 'flashcards' ? action.message.id
+          : action?.type === 'lesson-review' ? action.messageId : undefined }
       const fingerprint = await fingerprintRequest(identity)
       if (controller.signal.aborted) return
       const volatileKey = `${accountId}:${activeId}:${fingerprint ?? JSON.stringify(identity)}`
@@ -705,9 +745,9 @@ export function App() {
       if (latestSummary.trim()) setRecentReasoning({ messageId: result.assistantMessage.id, text: latestSummary })
       const currentDetail = active
       setSession(previous => mergeTurn(previous?.session.id === activeId ? previous : currentDetail, result))
-      const next = result.answeredQuiz ? undefined : activity
-        ? result.artifacts.find(item => item.component.type === (activity.action.type === 'quiz-next' ? 'quiz' : 'flashcards'))
-        : result.artifacts[0]
+      const next = result.answeredQuiz ? undefined : activityMode
+        ? result.artifacts.find(item => item.component.type === activityMode)
+        : result.artifacts.find(item => item.state.adaptivePlan !== true)
       if (next) { setArtifact(toArtifact(next)); if (activity || window.matchMedia('(min-width: 841px)').matches) setPane(true) }
       if (!activity) {
         clearDraft(accountId, activeId, draftRevision)
@@ -842,6 +882,7 @@ export function App() {
     if (!detail) return
     setView('study')
     const content = action.type === 'quiz-next' ? 'Next question' : action.type === 'quiz-answer' ? action.answer
+      : action.type === 'lesson-review' ? lessonReviewPrompts[action.kind]
       : `Create flashcards to review the key concepts in this earlier tutor reply: ${JSON.stringify(action.message.content.slice(0, 1800))}`
     await send(content, { detail, action, consent: approved })
   }
@@ -884,6 +925,20 @@ export function App() {
       }
       if (sending.current) return
       const chosenMode: Mode = action.type === 'study' || action.type === 'discuss' ? 'personal' : action.type
+      if (plan?.id === artifact.id && view === 'study' && !archivedStudy && action.type !== 'discuss') {
+        const prompt = action.type === 'flashcards' ? `Create 3 flashcards about ${action.topic}.`
+          : action.type === 'quiz' ? `Quiz me on ${action.topic}.` : `Teach me ${action.topic}.`
+        if (mobile) { setPane(false); setExpanded(false) }
+        if (value.trim() && value !== prompt) {
+          setTurnNotice('Your draft is still in the message box. Clear it before starting a different step.')
+          return
+        }
+        setTurnNotice('')
+        pickStarter(prompt)
+        await switchMode(chosenMode)
+        followLatest()
+        return
+      }
       const prompt = action.type === 'discuss' ? action.topic : `Help me study this topic: ${action.topic}`
       const saved = data?.artifacts.find(item => item.id === artifact.id)
       if (action.type === 'discuss' && view === 'study' && !archivedStudy) {
@@ -1185,6 +1240,10 @@ export function App() {
               <nav className="mode-nav" aria-label="Learning modes">
                 {modeOrder.map(id => { const Icon = modeInfo[id].icon; return <button key={id} type="button" className={id === mode ? 'selected' : ''} aria-pressed={id === mode} disabled={loading || busy || archivedStudy} onClick={() => void switchMode(id)}><Icon size={16} /><span>{modeInfo[id].label}</span></button> })}
               </nav>
+              {plan && <div className="study-plan-bar">
+                <button type="button" className="button quiet small" onClick={() => openArtifact(plan)}><Route size={15} aria-hidden="true" /> Study plan</button>
+                <span aria-live="polite">{currentPlanStep ? `Current step: ${currentPlanStep.title}` : 'All steps complete'}</span>
+              </div>}
               {issue && <div className="page-notice"><p className="notice error" role="alert">{issue}{!data && !loading && <button className="button small" type="button" onClick={() => window.location.reload()}>Reload workspace</button>}</p></div>}
               {turnNotice && !issue && <div className="page-notice"><p className="notice" role="status">{turnNotice}</p></div>}
               {showThread ? <>
@@ -1195,10 +1254,16 @@ export function App() {
                     followThread.current = atLatest
                     setShowJumpToLatest(!atLatest)
                   }}><div className="thread">
-                  {session?.messages.map(item => <ChatMessage
+                  {session?.messages.map((item, index) => <ChatMessage
                     key={item.id} message={item} artifacts={session.artifacts.filter(component => component.messageId === item.id)}
                     reasoningSummary={recentReasoning?.messageId === item.id ? recentReasoning.text : undefined}
                     onArtifact={openArtifact} onNote={showNote} busy={busy}
+                    planLesson={mode === 'adaptive' && planStart >= 0 && index >= planStart && item.activity === 'learning'}
+                    lessonReview={lessonReview?.messageId === item.id ? {
+                      kind: lessonReview.kind,
+                      run: () => void runActivity({ type: 'lesson-review', kind: lessonReview.kind, messageId: item.id })
+                        .catch(error => setIssue(error.message)),
+                    } : undefined}
                     onBranch={operation => { setBranch({ message: item, operation }); showModal('branch') }}
                     onFlashcards={() => {
                       void runActivity({ type: 'flashcards', message: item }).catch(error => setIssue(error.message))
@@ -1433,10 +1498,11 @@ function ReasoningSummary({ text, open }: { text: string; open?: boolean }) {
   </details>
 }
 
-function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onBranch, busy, reasoningSummary }: {
+function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onBranch, busy, reasoningSummary, lessonReview, planLesson }: {
   message: Message; artifacts: Artifact[]; onArtifact: (artifact: Artifact) => void; onNote: (draft: NoteDraft) => void
   onFlashcards: () => void; onBranch: (operation: BranchOperation) => void; busy: boolean
   reasoningSummary?: string
+  lessonReview?: { kind: LessonReview; run: () => void }; planLesson: boolean
 }) {
   const cards = artifacts.length > 0 ? <div className="inline-artifacts">{artifacts.map(item => <ArtifactCard key={item.id} artifact={toArtifact(item)} onOpen={() => onArtifact(item)} />)}</div> : null
   const citations = sourceCitationUrls(artifacts)
@@ -1453,7 +1519,12 @@ function ChatMessage({ message, artifacts, onArtifact, onNote, onFlashcards, onB
     {reasoningSummary && <ReasoningSummary text={reasoningSummary} />}
     <div className="message-copy"><Markdown content={message.content} citations={citations} /></div>
     {cards}
-    {!artifacts.some(item => item.component.type === 'flashcards') && flashcardOffer(message.content) &&
+    {lessonReview ? <div className="lesson-review">
+      <button type="button" className="button quiet small" disabled={busy} onClick={lessonReview.run}>
+        {lessonReview.kind === 'flashcards' ? <><Layers size={15} aria-hidden="true" /> Review with flashcards</>
+          : <><Target size={15} aria-hidden="true" /> Try one question</>}
+      </button>
+    </div> : !planLesson && !artifacts.some(item => item.component.type === 'flashcards') && flashcardOffer(message.content) &&
       <div className="inline-artifacts"><button type="button" className="button" disabled={busy} onClick={onFlashcards}>
         <Layers size={16} /> Generate flashcards
       </button></div>}
