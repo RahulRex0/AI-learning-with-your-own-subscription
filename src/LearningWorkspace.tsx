@@ -312,9 +312,15 @@ function Deck({ data, state, onPatch, onAction, initialDueOnly = false }: Intera
   )
 }
 
+export function roadmapCurrentStep(steps: readonly unknown[], completed: unknown) {
+  const finished = Array.isArray(completed) ? completed : []
+  return steps.findIndex((_, index) => !finished.includes(index))
+}
+
 function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>) {
   const completed = Array.isArray(state.completed) ? state.completed.filter(item => Number.isInteger(item)) as number[] : []
-  const open = numeric(state.expanded, 0)
+  const current = state.adaptivePlan === true ? roadmapCurrentStep(data.steps, completed) : -1
+  const open = numeric(state.expanded, Math.max(0, current))
 
   return (
     <>
@@ -327,7 +333,7 @@ function Roadmap({ data, state, onPatch, onAction }: InteractiveProps<'roadmap'>
           const done = completed.includes(index)
           return (
             <li className={`lw-step ${done ? 'lw-step-done' : ''}`} key={`${index}-${step.title}`}>
-              <button type="button" className="lw-step-toggle" aria-expanded={index === open}
+              <button type="button" className="lw-step-toggle" aria-expanded={index === open} aria-current={index === current ? 'step' : undefined}
                 onClick={() => onPatch({ type: 'set', values: { expanded: index === open ? -1 : index } })}>
                 <span className="lw-step-number">{done ? <Check size={16} /> : index + 1}</span>
                 <span><strong>{step.title}</strong>{step.minutes && <small>{step.minutes} min</small>}</span>

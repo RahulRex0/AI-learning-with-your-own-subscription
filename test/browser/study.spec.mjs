@@ -335,7 +335,7 @@ test('tutor Markdown activates only exact server-provided citations', async ({ p
 test('accepting the tutor’s flashcard offer saves an interactive deck in the same conversation', async ({ page }) => {
   await openStudy(page);
   await submit(page, 'Explain Python list basics');
-  await expect(page.getByText(/Would you like me to make four flashcards\?/)).toBeVisible();
+  await expect(page.getByRole('article').getByText(/Would you like me to make four flashcards\?/)).toBeVisible();
   const originalSession = currentSession(page);
 
   await submit(page, 'Yes, please');
@@ -369,9 +369,114 @@ test('accepting the tutor’s flashcard offer saves an interactive deck in the s
   await expect(deck).toHaveCount(0);
 });
 
-test('an Adaptive Study check reopens after refresh and progresses to independent application', async ({ page }) => {
+test('Adaptive Study starts with a plan and a worked example before optional practice', async ({ page }) => {
   await openStudy(page);
   await submit(page, 'Teach me binary search');
+  const lesson = page.getByRole('article').filter({ hasText: 'Pick the middle value' });
+  await expect(lesson.getByText(/In \[2, 4, 6, 8, 10\]/u)).toBeVisible();
+  const check = page.getByRole('region', { name: 'Knowledge check' });
+  await expect(check).toHaveCount(0);
+  const plan = page.getByRole('region', { name: 'Roadmap' });
+  await button(page, 'Study plan').click();
+  await expect(plan.getByRole('button', { name: /Find when an answer is missing/u })).toBeVisible();
+  const { artifacts } = await sessionDetail(page);
+  expect(artifacts.map(artifact => artifact.component.type)).toEqual(['roadmap']);
+  expect(artifacts.filter(artifact => artifact.component.type === 'roadmap')).toMatchObject([
+    { component: { title: 'Binary search study plan' }, state: { adaptivePlan: true } },
+  ]);
+
+  await expect(button(page, 'Review with flashcards')).toHaveCount(0);
+  await button(page, 'Try one question').click();
+  await expect(check.getByText('What happens to the search range at each step?')).toBeVisible();
+  const questions = (await sessionDetail(page)).artifacts.filter(artifact => artifact.component.type === 'quiz');
+  expect(questions).toHaveLength(1);
+
+  await submit(page, 'I don’t know how');
+  const workedExample = page.getByRole('article').filter({ hasText: 'Step 1: Start with the full search range' });
+  await expect(workedExample.getByText(/Step 3: Keep only the half that can contain the target/u)).toBeVisible();
+  const detail = await sessionDetail(page);
+  expect(detail.session.mode).toBe('adaptive');
+  expect(detail.artifacts.filter(artifact => artifact.component.type === 'quiz').map(artifact => artifact.id)).toEqual([questions[0].id]);
+});
+
+test('Adaptive Study spaces out its practice and flashcard suggestions', async ({ page }) => {
+  await openStudy(page);
+  await submit(page, 'Teach me binary search');
+  await expect(button(page, 'Try one question')).toBeVisible();
+
+  await submit(page, 'Teach me another binary search example.');
+  await expect(page.getByRole('article').getByText(/Here is another example/u)).toBeVisible();
+  await expect(button(page, 'Try one question')).toHaveCount(0);
+  await expect(button(page, 'Review with flashcards')).toHaveCount(0);
+
+  await submit(page, 'Teach me one more binary search example.');
+  await expect(page.getByRole('article').getByText(/Here is one more example/u)).toBeVisible();
+  await expect(button(page, 'Try one question')).toHaveCount(0);
+  await expect(button(page, 'Review with flashcards')).toBeVisible();
+  expect((await sessionDetail(page)).artifacts.map(artifact => artifact.component.type)).toEqual(['roadmap']);
+
+  await button(page, 'Review with flashcards').click();
+  const deck = page.getByRole('region', { name: 'Flashcards' });
+  await expect(deck.getByRole('heading', { name: 'Binary search flashcards' })).toBeVisible();
+  expect((await sessionDetail(page)).artifacts.find(artifact => artifact.component.type === 'flashcards')?.component.cards).toHaveLength(3);
+  await expect(button(page, 'Review with flashcards')).toHaveCount(0);
+});
+
+test('the same saved study plan guides the next lesson after a mode change and reload', async ({ page }) => {
+  await openStudy(page);
+  await submit(page, 'Teach me binary search');
+  await expect(page.getByText('Current step: Pick the middle value', { exact: true })).toBeVisible();
+  const initial = await sessionDetail(page);
+  const roadmap = initial.artifacts.find(artifact => artifact.state.adaptivePlan === true);
+  expect(roadmap?.component.type).toBe('roadmap');
+
+  await button(page, 'Study plan').click();
+  const plan = page.getByRole('region', { name: 'Roadmap' });
+  await button(plan, 'Mark complete').click();
+  await expect.poll(async () => (await sessionDetail(page)).artifacts.find(artifact => artifact.id === roadmap.id)?.state.completed).toEqual([0]);
+  await expect(page.getByText('Current step: Find when an answer is missing', { exact: true })).toBeVisible();
+
+  const modes = page.getByRole('navigation', { name: 'Learning modes' });
+  await button(modes, 'Personal Study').click();
+  await expect.poll(async () => (await sessionDetail(page)).session.mode).toBe('personal');
+  await page.reload();
+  await expect(button(modes, 'Personal Study')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('Current step: Find when an answer is missing', { exact: true })).toBeVisible();
+  await button(page, 'Study plan').click();
+  await expect(plan.getByRole('progressbar', { name: 'Roadmap progress' })).toHaveAttribute('aria-valuenow', '1');
+  await submit(page, 'Teach me the current step.');
+  await expect(page.getByRole('article').getByText(/Stop looking when there are no positions left/u)).toBeVisible();
+
+  const detail = await sessionDetail(page);
+  expect(detail.session.id).toBe(initial.session.id);
+  expect(detail.artifacts.filter(artifact => artifact.component.type === 'roadmap').map(artifact => artifact.id)).toEqual([roadmap.id]);
+  expect(detail.artifacts.filter(artifact => artifact.component.type === 'quiz')).toHaveLength(0);
+});
+
+test('an Adaptive Study answer asking for help opens a walkthrough without awarding mastery', async ({ page }) => {
+  await openStudy(page);
+  await submit(page, 'Quiz me on binary search');
+  const check = page.getByRole('region', { name: 'Knowledge check' });
+  await expect(check.getByText('What happens to the search range at each step?')).toBeVisible();
+  const questions = (await sessionDetail(page)).artifacts.filter(artifact => artifact.component.type === 'quiz');
+  expect(questions).toHaveLength(1);
+
+  await check.getByRole('textbox').fill('I dont remember how to write the code for this');
+  await button(check, 'Check answer').click();
+  const walkthrough = page.getByRole('article').filter({ hasText: 'Step 1: Start with the full search range' });
+  await expect(walkthrough.getByText(/Step 3: Keep only the half that can contain the target/u)).toBeVisible();
+
+  const detail = await sessionDetail(page);
+  const savedQuestions = detail.artifacts.filter(artifact => artifact.component.type === 'quiz');
+  expect(savedQuestions).toMatchObject([{ id: questions[0].id, state: { done: true, quizOutcome: 'revealed' } }]);
+  const exported = await page.request.get('/api/export');
+  expect(exported.ok()).toBe(true);
+  expect((await exported.json()).evidence).toEqual([]);
+});
+
+test('an Adaptive Study check reopens after refresh and progresses to independent application', async ({ page }) => {
+  await openStudy(page);
+  await submit(page, 'Quiz me on binary search');
   const check = page.getByRole('region', { name: 'Knowledge check' });
   await expect(check.getByText('Starting check', { exact: true })).toBeVisible();
   const originalSession = currentSession(page);
@@ -393,7 +498,7 @@ test('on mobile, a learner can stop grading without closing the Adaptive Study c
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
   await expect(editor(page)).toBeEnabled();
-  await submit(page, 'Teach me binary search');
+  await submit(page, 'Quiz me on binary search');
   await page.getByRole('button', { name: /Binary search activity Starting check/u }).click();
   const check = page.getByRole('region', { name: 'Knowledge check' });
   const answer = check.getByRole('textbox');

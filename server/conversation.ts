@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { credentialSourceSchema, modeSchema, providerIdSchema, type Activity, type Component, type ProviderSelection } from '../shared/protocol.js';
 import { quizOptionsSchema, quizOutcomeSchema, quizRunSchema, type QuizRun } from '../shared/quiz.js';
+import { continuesStudyPlan, requestsWalkthrough } from '../shared/study-intent.js';
 import { rateLimit, type Account } from './auth.js';
 import { artifactFields, messageFields, pool, sessionFields, storageTransaction } from './db.js';
 import { accountFrom, HttpError, ownedSession, storageLimitError, uuid, type StudySession } from './http.js';
@@ -17,8 +18,8 @@ import { diagnostic } from './diagnostics.js';
 import { savedProviderSchema } from './workspace.js';
 import { beginTurn, cancelTurn, completeTurn, monitorTurn, readCompletedTurn, releaseTurn, turnStatus } from './turns.js';
 import {
-  adaptiveAttemptsFor, adaptiveCheckpointSchema, adaptiveFeedbackSchema, isAdaptivePractice, purposeOf,
-  selectNextAction, startsAdaptiveQuiz, startsGuidedStudy, type TeachingAction,
+  adaptiveAttemptsFor, adaptiveCheckpointSchema, adaptiveFeedbackSchema, isAdaptivePractice, isFocusedLessonRequest, purposeOf,
+  selectNextAction, startsAdaptiveQuiz, startsGuidedStudy, type StudyPlanContext, type TeachingAction,
 } from './teaching-policy.js';
 
 const apiKeySchema = z.string().trim().min(1).max(2048);
@@ -117,7 +118,7 @@ async function getWrittenQuestion(session: StudySession, userId: string, artifac
   const maxAttempts = adaptive ? adaptiveAttemptsFor(adaptive.purpose) : run ? 3 : 1;
   return {
     id: artifact.id, question: question.question, concept: question.concept ?? question.title,
-    expectedAnswer: question.explanation, run, scope: quizScopeSchema.safeParse(artifact.state.quizScope).data,
+    expectedAnswer: question.explanation, correctIndex: question.correctIndex, run, scope: quizScopeSchema.safeParse(artifact.state.quizScope).data,
     adaptive, maxAttempts, allowRetry: attempts + 1 < maxAttempts,
   };
 }
@@ -207,13 +208,43 @@ async function getKnowledge(user: Account, projectId: string | null, content: st
   return rows;
 }
 
-async function hasOpenAdaptiveCheck(userId: string, sessionId: string) {
-  const { rows: [check] } = await pool.query<{ open: boolean }>(`
-    SELECT a.state->'done' IS DISTINCT FROM 'true'::jsonb AS open
+async function getStudyPlan(userId: string, sessionId: string): Promise<StudyPlanContext | undefined> {
+  const { rows: [plan] } = await pool.query<{
+    component: Extract<Component, { type: 'roadmap' }>;
+    state: Artifact['state'];
+  }>(`
+    SELECT component,state FROM artifacts
+    WHERE user_id=$1 AND session_id=$2 AND component->>'type'='roadmap' AND state @> '{"adaptivePlan":true}'::jsonb
+    ORDER BY updated_at DESC,id DESC LIMIT 1`, [userId, sessionId]);
+  if (!plan) return;
+  const { title, steps } = plan.component;
+  const completed = Array.isArray(plan.state.completed) ? plan.state.completed : [];
+  const [step, ...remaining] = steps.filter((_, index) => !completed.includes(index));
+  return {
+    title,
+    currentStep: step && { title: step.title, concept: step.concept, description: step.description.slice(0, 400) },
+    upcomingSteps: remaining.slice(0, 4).map(item => item.title),
+    completed: steps.length - remaining.length - (step ? 1 : 0),
+    total: steps.length,
+  };
+}
+
+async function getOpenAdaptiveCheck(userId: string, sessionId: string) {
+  const { rows: [check] } = await pool.query<{
+    id: string; component: Extract<Component, { type: 'quiz' }>; state: Artifact['state'];
+  }>(`
+    SELECT a.id,a.component,a.state
     FROM artifacts a JOIN messages m ON m.id=a.message_id
     WHERE a.user_id=$1 AND a.session_id=$2 AND a.component->>'type'='quiz' AND a.state ? 'adaptive'
     ORDER BY m.created_at DESC,m.id DESC LIMIT 1`, [userId, sessionId]);
-  return check?.open === true;
+  if (!check || check.state.done === true) return;
+  const { question, title, concept, explanation, correctIndex, options } = check.component;
+  const correctOption = correctIndex === undefined ? undefined : options[correctIndex];
+  return {
+    id: check.id, question, concept: concept ?? title, correctIndex,
+    expectedAnswer: [correctOption, explanation].filter(Boolean).join('\n') || undefined,
+    scope: quizScopeSchema.safeParse(check.state.quizScope).data,
+  };
 }
 
 async function getMaterials(userId: string, session: StudySession, ids: string[], scope: 'context' | 'selected' | 'saved') {
@@ -318,31 +349,41 @@ conversationRoutes.post('/sessions/:id/messages',
       if (session.archived) throw new HttpError(409, 'Restore this archived session to continue studying.');
 
       const quiz = payload.continueQuizId ? await getQuizContinuation(session, user.id, payload.continueQuizId) : undefined;
-      const written = payload.answerQuizId ? await getWrittenQuestion(session, user.id, payload.answerQuizId) : undefined;
-      const mode = quiz || written ? 'quiz' : payload.mode ?? session.mode;
+      const submitted = payload.answerQuizId ? await getWrittenQuestion(session, user.id, payload.answerQuizId) : undefined;
+      const mode = quiz || submitted ? 'quiz' : payload.mode ?? session.mode;
       if (payload.quizOptions && mode !== 'quiz') throw new HttpError(422, 'Quiz settings are available only in Quiz mode.');
       if (payload.teachingReviewConceptId && mode !== 'adaptive') {
         throw new HttpError(422, 'Retention checks are available in Adaptive Study.');
       }
       const teachingReview = payload.teachingReviewConceptId
         ? await getTeachingReview(user, session, payload.teachingReviewConceptId) : undefined;
+      const guidedMode = mode === 'adaptive' || mode === 'personal';
+      const walkthrough = !quiz && !teachingReview && !payload.quizOptions
+        && (guidedMode || !!submitted?.adaptive) && requestsWalkthrough(payload.content);
+      const practiceControl = mode === 'adaptive' && !teachingReview && isPracticeControl(payload.content);
+      const openCheck = mode === 'adaptive' && (walkthrough || practiceControl)
+        ? await getOpenAdaptiveCheck(user.id, session.id) : undefined;
+      const walkthroughCheck = walkthrough ? submitted ?? openCheck : undefined;
+      const written = walkthrough ? undefined : submitted;
       const savedReviewScope = !payload.materialIds.length && !payload.search
         && (payload.sourceMode === 'mixed' || teachingReview?.scope?.sourceMode === 'materials')
         ? teachingReview?.scope : undefined;
-      const sourceMode = quiz?.scope?.sourceMode ?? written?.scope?.sourceMode
+      const questionScope = quiz?.scope ?? submitted?.scope ?? walkthroughCheck?.scope;
+      const sourceMode = questionScope?.sourceMode
         ?? (!payload.search && teachingReview?.scope?.sourceMode === 'materials' ? 'materials' : payload.sourceMode);
-      const materialIds = quiz?.scope?.materialIds ?? written?.scope?.materialIds ?? savedReviewScope?.materialIds ?? payload.materialIds;
-      const savedSourcesOnly = sourceMode === 'materials' && materialIds.length > 0 && Boolean(quiz?.teachingAction || savedReviewScope);
+      const materialIds = questionScope?.materialIds ?? savedReviewScope?.materialIds ?? payload.materialIds;
+      const savedSourcesOnly = sourceMode === 'materials' && materialIds.length > 0
+        && Boolean(quiz?.teachingAction || walkthroughCheck || savedReviewScope);
       const materialScope = savedSourcesOnly ? 'saved' : teachingReview && sourceMode === 'materials' && payload.materialIds.length ? 'selected' : 'context';
-      if (payload.search && sourceMode === 'materials' && !quiz?.scope && !written) {
+      if (payload.search && sourceMode === 'materials' && !questionScope && !written) {
         throw new HttpError(422, 'Choose mixed sources before enabling web research.');
       }
-      const [history, knowledge, materials, activityContext, directQuizControl] = await Promise.all([
+      const [history, knowledge, materials, activityContext, studyPlan] = await Promise.all([
         written ? [] : getHistory(user.id, session),
         written ? [] : getKnowledge(user, session.projectId, quiz?.topic ?? payload.content, session.temporary),
         written ? [] : getMaterials(user.id, session, materialIds, materialScope),
         written ? undefined : getActivityContext(user.id, session),
-        mode === 'adaptive' && !teachingReview && isPracticeControl(payload.content) && hasOpenAdaptiveCheck(user.id, session.id),
+        written ? undefined : getStudyPlan(user.id, session.id),
       ]);
       if (!written && sourceMode === 'materials' && materials.length === 0) {
         throw new HttpError(422, savedSourcesOnly
@@ -354,11 +395,28 @@ conversationRoutes.post('/sessions/:id/messages',
       const quizRun: QuizRun | undefined = quiz?.run
         ? { ...quiz.run, number: quiz.run.number + 1 }
         : payload.quizOptions ? { id: randomUUID(), number: 1, options: payload.quizOptions } : undefined;
-      const initialAdaptive = !quiz && !written && (mode === 'adaptive' && startsGuidedStudy(payload.content)
-        || mode === 'quiz' && (payload.quizOptions ? isAdaptivePractice(payload.quizOptions) : startsAdaptiveQuiz(payload.content)));
-      const goal = initialAdaptive ? payload.content.trim().split(/\r?\n/u, 1)[0].slice(0, 380) : undefined;
-      const teachingAction: TeachingAction | undefined = teachingReview?.action ?? quiz?.teachingAction
-        ?? (initialAdaptive ? { kind: 'diagnose', goal } : undefined);
+      let teachingAction: TeachingAction | undefined = teachingReview?.action ?? quiz?.teachingAction;
+      if (walkthrough) {
+        teachingAction = {
+          kind: 'walkthrough',
+          skill: walkthroughCheck && { concept: walkthroughCheck.concept },
+          priorQuestion: walkthroughCheck?.question,
+          expectedAnswer: walkthroughCheck?.expectedAnswer,
+        };
+      } else if (!teachingAction && !quiz && !written) {
+        const continuation = continuesStudyPlan(payload.content);
+        const existingGoal = continuation && mode === 'adaptive' && !studyPlan
+          ? history.find(message => message.role === 'user' && startsGuidedStudy(message.content)
+            && !isFocusedLessonRequest(message.content))?.content : undefined;
+        const goal = (existingGoal ?? payload.content).trim().split(/\r?\n/u, 1)[0].slice(0, 380);
+        if (guidedMode && (startsGuidedStudy(payload.content) || continuation && (studyPlan || existingGoal))) {
+          const startPlan = mode === 'adaptive' && !studyPlan && !isFocusedLessonRequest(goal);
+          teachingAction = { kind: startPlan ? 'adaptive_lesson' : 'lesson', goal };
+        } else if (mode === 'adaptive' && startsAdaptiveQuiz(payload.content)
+          || mode === 'quiz' && (payload.quizOptions ? isAdaptivePractice(payload.quizOptions) : startsAdaptiveQuiz(payload.content))) {
+          teachingAction = { kind: 'diagnose', goal };
+        }
+      }
       const emit = (event: object) => {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n');
       };
@@ -376,10 +434,11 @@ conversationRoutes.post('/sessions/:id/messages',
       };
       try {
         const reply = await runTutor({
-          mode: directQuizControl ? 'quiz' : mode,
+          mode: practiceControl && openCheck ? 'quiz' : mode,
           continueQuiz: quiz,
           quizOptions: quizRun?.options,
           teachingAction,
+          studyPlan,
           answerQuiz: written ? {
             question: written.question, concept: written.concept, expectedAnswer: written.expectedAnswer, answer: payload.content,
             questionType: written.run?.options.questionType, allowRetry: written.allowRetry,
@@ -462,6 +521,20 @@ conversationRoutes.post('/sessions/:id/messages',
               });
             }
           }
+          if (walkthroughCheck) {
+            const state = {
+              done: true,
+              correct: false,
+              correctIndex: walkthroughCheck.correctIndex,
+              quizOutcome: 'revealed',
+              feedback: 'See the step-by-step explanation in the conversation.',
+            };
+            const { rows: [saved] } = await db.query<Artifact>(`
+              UPDATE artifacts SET state=state || $4::jsonb, updated_at=now()
+              WHERE id=$1 AND session_id=$2 AND user_id=$3 AND NOT (state @> '{"done":true}'::jsonb)
+              RETURNING ${artifactFields}`, [walkthroughCheck.id, session.id, user.id, JSON.stringify(state)]);
+            if (saved) answeredQuiz = publicArtifact(saved);
+          }
           const { rows: [userMessage] } = await db.query(
             `INSERT INTO messages(session_id,user_id,role,content) VALUES($1,$2,'user',$3) RETURNING ${messageFields}`,
             [session.id, user.id, payload.content],
@@ -474,7 +547,10 @@ conversationRoutes.post('/sessions/:id/messages',
           const artifacts: Artifact[] = [];
           let continuedQuiz: Artifact | undefined;
           for (const component of reply.components) {
-            let quizState = {};
+            let artifactState: Artifact['state'] = {};
+            if (component.type === 'roadmap' && teachingAction?.kind === 'adaptive_lesson') {
+              artifactState = { adaptivePlan: true };
+            }
             if (component.type === 'quiz') {
               const adaptive = teachingAction && {
                 purpose: purposeOf(teachingAction.kind),
@@ -483,7 +559,7 @@ conversationRoutes.post('/sessions/:id/messages',
                 goal: teachingAction.goal,
                 verificationDueAt: teachingAction.verificationDueAt,
               };
-              quizState = {
+              artifactState = {
                 quizScope: { sourceMode, materialIds: adaptive && sourceMode === 'materials' ? materials.map(item => item.id) : materialIds },
                 ...(quizRun ? { quizRun, quizTopic: quiz?.topic ?? component.title } : {}),
                 ...(adaptive ? { adaptive } : {}),
@@ -491,7 +567,7 @@ conversationRoutes.post('/sessions/:id/messages',
             }
             const { rows: [artifact] } = await db.query<Artifact>(
               `INSERT INTO artifacts(message_id,session_id,user_id,component,state) VALUES($1,$2,$3,$4,$5) RETURNING ${artifactFields}`,
-              [assistantMessage.id, session.id, user.id, component, quizState],
+              [assistantMessage.id, session.id, user.id, component, artifactState],
             );
             if (component.type === 'quiz' && payload.continueQuizId) {
               const { rows: [linked] } = await db.query<Artifact>(`UPDATE artifacts SET state=state || jsonb_build_object('nextQuizId',$4::text)
@@ -506,7 +582,7 @@ conversationRoutes.post('/sessions/:id/messages',
           const { rows: [updated] } = await db.query<StudySession>(
             `UPDATE study_sessions SET title=CASE WHEN title='Untitled session' THEN $3 ELSE title END,
               mode=CASE WHEN mode=$4 THEN $5 ELSE mode END,updated_at=now()
-              WHERE id=$1 AND user_id=$2 RETURNING ${sessionFields}`, [session.id, user.id, title, session.mode, quiz || written ? session.mode : mode],
+              WHERE id=$1 AND user_id=$2 RETURNING ${sessionFields}`, [session.id, user.id, title, session.mode, quiz || submitted ? session.mode : mode],
           );
           await completeTurn(db, session.id, token, request, {
             userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, artifactIds: artifacts.map(artifact => artifact.id),

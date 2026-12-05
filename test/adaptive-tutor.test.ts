@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { defaultQuizOptions } from '../shared/quiz';
+import { requestsWalkthrough, startsGuidedStudy } from '../server/teaching-policy';
 import { runTutor, type TutorInput } from '../server/tutor';
 
 const provider = { id: 'ollama', model: 'fixtures/adaptive-test' } as const;
@@ -18,12 +19,137 @@ function stubTutor(t: TestContext, response: (request: { messages: { content: st
   });
 }
 
+test('explicit teaching and help requests remain distinct from practice and submitted reasoning', () => {
+  assert.equal(startsGuidedStudy('Teach me C++ with a worked example, then quiz me.'), true);
+  assert.equal(startsGuidedStudy('Quiz me about C++ vectors.'), false);
+  assert.equal(requestsWalkthrough('I don’t know how to write this loop.'), true);
+  assert.equal(requestsWalkthrough('I dont remember how to write the code for this'), true);
+  assert.equal(requestsWalkthrough('I think the loop should stop before the last index.'), false);
+});
+
+test('an adaptive lesson explains a prerequisite with a worked example before any practice', async t => {
+  const request = 'Teach me C++ so that I can solve LeetCode questions';
+  const lesson = [
+    'A vector is a list of values. Number the positions from zero.',
+    '',
+    'For example, if nums contains 6, 10, and 8, then nums[0] is 6 and nums[1] is 10.',
+  ].join('\n');
+  stubTutor(t, ({ messages, response_format }) => {
+    assert.match(messages[0].content, /plain, everyday language/iu);
+    assert.match(messages[0].content, /\b(?:define|explain)\b[^.!?\n]*\b(?:terms?|jargon|symbols?)\b/iu);
+    const context = JSON.parse(messages.at(-1)!.content);
+    assert.deepEqual(context.teachingAction, { kind: 'lesson', goal: request });
+    assert.match(context.operation, /beginner/iu);
+    assert.match(context.operation, /worked example/iu);
+    const properties = response_format.json_schema.schema.properties as { components: { maxItems: number } };
+    assert.equal(properties.components.maxItems, 0);
+    return {
+      text: lesson, activity: 'practicing',
+      components: [{
+        type: 'quiz', title: 'Vector indexing', question: 'What index reads the third value?',
+        options: [], explanation: 'Index 2 reads the third value.',
+      }],
+    };
+  });
+
+  const visible: string[] = [];
+  const reply = await runTutor({
+    mode: 'adaptive', provider, messages: [{ role: 'user', content: request }],
+    teachingAction: { kind: 'lesson', goal: request },
+  }, text => visible.push(text));
+
+  assert.equal(reply.activity, 'learning');
+  assert.equal(reply.text, lesson);
+  assert.equal(visible.join(''), lesson);
+  assert.deepEqual(reply.components, []);
+});
+
+test('the first Adaptive Study reply pairs a worked example with one plan and rejects a quiz', async t => {
+  const request = 'Teach me C++ for LeetCode';
+  const lesson = 'A variable is a name for a value. For example, `int score = 4;` gives the whole number 4 the name score.';
+  const roadmap = {
+    type: 'roadmap', title: 'C++ for LeetCode',
+    steps: [
+      { title: 'Use variables', description: 'Give values names so you can reuse them.' },
+      { title: 'Read a list', description: 'Look up values by their position.' },
+      { title: 'Search a list', description: 'Use a loop to find a target value.' },
+    ],
+  };
+  let includeQuiz = false;
+  stubTutor(t, ({ messages, response_format }) => {
+    const { teachingAction, operation } = JSON.parse(messages.at(-1)!.content);
+    assert.equal(teachingAction.kind, 'adaptive_lesson');
+    assert.match(operation, /worked example/iu);
+    const properties = response_format.json_schema.schema.properties as {
+      components: { minItems: number; maxItems: number; items: { properties: { type: { const: string }; steps: { minItems: number; maxItems: number } } } };
+    };
+    assert.equal(properties.components.minItems, 1);
+    assert.equal(properties.components.maxItems, 1);
+    assert.equal(properties.components.items.properties.type.const, 'roadmap');
+    assert.equal(properties.components.items.properties.steps.minItems, 2);
+    assert.equal(properties.components.items.properties.steps.maxItems, 5);
+    return {
+      text: lesson,
+      activity: 'learning',
+      components: includeQuiz ? [roadmap, {
+        type: 'quiz', title: 'Variables', question: 'What value is named score?',
+        options: [], explanation: 'The value is 4.',
+      }] : [roadmap],
+    };
+  });
+
+  const input: TutorInput = {
+    mode: 'adaptive', provider, messages: [{ role: 'user', content: request }],
+    teachingAction: { kind: 'adaptive_lesson', goal: request },
+  };
+  const reply = await runTutor(input);
+  assert.equal(reply.activity, 'learning');
+  assert.equal(reply.text, lesson);
+  assert.deepEqual(reply.components, [roadmap]);
+
+  includeQuiz = true;
+  await assert.rejects(runTutor(input), { code: 'response_schema_invalid' });
+});
+
+test('an adaptive walkthrough demonstrates the pending problem step by step', async t => {
+  const request = 'I don’t know how to write the code for this';
+  const question = 'Given a valid unsigned index i and an unsigned offset k, when is nums[i - k] safe to read?';
+  const answer = 'Check i >= k before evaluating i - k to avoid unsigned wraparound.';
+  const walkthrough = [
+    '1. Make sure the offset k is no greater than the valid index i.',
+    '2. Use the condition `i >= k` before subtracting.',
+    '3. When it is true, `i - k` stays between zero and i, so `nums[i - k]` is safe to read.',
+  ].join('\n');
+  stubTutor(t, ({ messages }) => {
+    const context = JSON.parse(messages.at(-1)!.content);
+    assert.equal(context.learnerRequest, request);
+    assert.equal(context.teachingAction.kind, 'walkthrough');
+    assert.equal(context.teachingAction.priorQuestion, question);
+    assert.equal(context.teachingAction.expectedAnswer, answer);
+    assert.match(context.operation, /step[- ]by[- ]step/iu);
+    return { text: walkthrough, activity: 'learning', components: [] };
+  });
+
+  const visible: string[] = [];
+  const reply = await runTutor({
+    mode: 'adaptive', provider, messages: [{ role: 'user', content: request }],
+    teachingAction: { kind: 'walkthrough', skill: { concept: 'Vector indexing' }, priorQuestion: question, expectedAnswer: answer },
+  }, text => visible.push(text));
+
+  assert.equal(reply.activity, 'learning');
+  assert.equal(reply.text, walkthrough);
+  assert.equal(visible.join(''), walkthrough);
+  assert.deepEqual(reply.components, []);
+  assert.equal(reply.assessment, undefined);
+});
+
 test('adaptive progress uses a private grading rubric and validates a fresh concept and question before streaming', async t => {
   const oldQuestion = 'Which part of a water wheel speeds up?';
   const privateRubric = 'The explanation must link direction to the sign of the slope.';
   const question = 'How can you tell that the water level is falling from a graph of depth over time?';
   let requests = 0;
   const stub = stubTutor(t, ({ messages, response_format }) => {
+    assert.match(messages[0].content, /plain, everyday language/iu);
     const data = JSON.parse(messages.at(-1)!.content);
     assert.deepEqual(data.teachingAction, { kind: 'progress', priorConcept: 'Water wheels' });
     assert.deepEqual(data.recentQuizQuestions, [oldQuestion]);
