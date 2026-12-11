@@ -93,6 +93,9 @@ export async function cancelTurn(sessionId: string, userId: string, requestId: s
       INSERT INTO conversation_turns(session_id,request_id,cancelled) VALUES($1,$2,true)
       ON CONFLICT(session_id,request_id) DO UPDATE SET cancelled=true
       WHERE conversation_turns.result IS NULL RETURNING attempt_id`, [sessionId, requestId]);
+    if (turn?.attempt_id) {
+      await db.query('DELETE FROM generation_locks WHERE session_id=$1 AND token=$2', [sessionId, turn.attempt_id]);
+    }
     return turn?.attempt_id;
   });
   if (token) active.get(token)?.abort();

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { once } from 'node:events';
 import express, { type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import { createGuest, login, logout, rateLimit, register, requireAccount } from './auth.js';
@@ -112,7 +113,9 @@ const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? '127.0.0.1';
 try {
   await migrate();
-  const listener = app.listen(port, host, () => console.log('Study AI listening on http://' + host + ':' + port));
+  const listener = app.listen(port, host);
+  await once(listener, 'listening');
+  console.log('Study AI listening on http://' + host + ':' + port);
   let shuttingDown = false;
   let cleaning = false;
   async function cleanup() {
@@ -140,7 +143,7 @@ try {
   process.on('SIGINT', close);
   process.on('SIGTERM', close);
 } catch (error) {
-  console.error('Study AI could not initialize PostgreSQL.', error instanceof Error ? error.message : '');
+  console.error('Study AI API could not start.', error instanceof Error ? error.message : '');
   await pool.end();
   process.exitCode = 1;
 }

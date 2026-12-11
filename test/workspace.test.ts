@@ -574,15 +574,23 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.doesNotMatch(JSON.stringify(exportedQuiz), /A private model answer|correctIndex/);
     const runId = firstQuiz.state.quizRun.id;
     assert.deepEqual(firstQuiz.state.quizRun, { id: runId, number: 1, options: settings });
+    assert.deepEqual(firstQuiz.state.quizScope, { sourceMode: 'materials', materialIds: [material.id] });
     assert.equal(firstQuiz.component.options.length, 3);
     await learner.json('/artifacts/' + firstQuiz.id + '/quiz-summary', 409);
     await learner.json(configuredPath, 400, 'POST', { provider, continueQuizId: firstQuiz.id, content: 'Next question', quizOptions: settings });
     await learner.json(configuredPath, 409, 'POST', { provider, continueQuizId: firstQuiz.id, content: 'Next question' });
     const firstResult = await learner.json('/artifacts/' + firstQuiz.id + '/quiz', 200, 'POST', { action: 'answer', answer: 0 });
     assert.equal(firstResult.artifact.state.quizOutcome, 'independent');
+    const unrelatedMaterial = await learner.json('/materials', 201, 'POST', {
+      name: 'Unrelated geometry notes.txt', mimeType: 'text/plain',
+      content: 'A triangle has three sides.', sessionId: configuredSession.id,
+    });
     const secondQuestion = await lastStudyEvent(configuredPath, { provider, continueQuizId: firstQuiz.id, content: 'Next question' });
     assert.equal(secondQuestion.type, 'done', JSON.stringify(secondQuestion));
     const secondQuiz = secondQuestion.artifacts[0];
+    assert.match(upstreamRequests.at(-1)!.body, /Acceleration/);
+    assert.doesNotMatch(upstreamRequests.at(-1)!.body, /Unrelated geometry notes|A triangle has three sides/);
+    assert.deepEqual(secondQuiz.state.quizScope, firstQuiz.state.quizScope);
     assert.deepEqual(secondQuiz.state.quizRun, { id: runId, number: 2, options: settings });
     assert.equal(secondQuestion.continuedQuiz.state.nextQuizId, secondQuiz.id);
     await learner.json(configuredPath, 409, 'POST', { provider, continueQuizId: firstQuiz.id, content: 'Next question' });
@@ -607,6 +615,26 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const loadedConfigured = await learner.json('/sessions/' + configuredSession.id);
     assert.equal(loadedConfigured.artifacts.length, 3);
     assert.equal(loadedConfigured.artifacts.find((item: { id: string }) => item.id === firstQuiz.id).state.nextQuizId, secondQuiz.id);
+
+    const sourceSession = await learner.json('/sessions', 201, 'POST', { mode: 'quiz' });
+    const sourcePath = '/sessions/' + sourceSession.id + '/messages';
+    const sessionMaterial = await learner.json('/materials', 201, 'POST', {
+      name: 'Motion practice.txt', mimeType: 'text/plain',
+      content: 'Acceleration measures how fast velocity changes.', sessionId: sourceSession.id,
+    });
+    const sourceTurn = await lastStudyEvent(sourcePath, { provider, content: 'Create a multiple-choice quiz on motion.', sourceMode: 'materials' });
+    assert.equal(sourceTurn.type, 'done', JSON.stringify(sourceTurn));
+    const sourceQuiz = sourceTurn.artifacts[0];
+    assert.deepEqual(sourceQuiz.state.quizScope, { sourceMode: 'materials', materialIds: [sessionMaterial.id] });
+    const answeredSource = await learner.json('/artifacts/' + sourceQuiz.id + '/quiz', 200, 'POST', { action: 'answer', answer: 1 });
+    assert.equal(answeredSource.artifact.state.done, true);
+    assert.equal((await learner.request('/materials/' + sessionMaterial.id, 'DELETE')).status, 204);
+    const requestsBeforeMissingSource = upstreamRequests.length;
+    const missingSource = await learner.json(sourcePath, 422, 'POST', {
+      provider, continueQuizId: sourceQuiz.id, content: 'Next question', materialIds: [unrelatedMaterial.id],
+    });
+    assert.match(missingSource.error, /original study materials are unavailable/);
+    assert.equal(upstreamRequests.length, requestsBeforeMissingSource);
 
     const fill = await lastStudyEvent(configuredPath, { provider, content: 'Test acceleration',
       quizOptions: { difficulty: 'beginner', questionType: 'fill-in-the-blank', length: null } });
@@ -914,6 +942,24 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal((await retryLearner.request(statusPath(stopBeforeSend.requestId), 'DELETE')).status, 204);
     await retryLearner.json(messagePath, 409, 'POST', stopBeforeSend);
     assert.equal(upstreamRequests.length, upstreamBeforeStop);
+
+    const otherWorkerSession = await retryLearner.json('/sessions', 201, 'POST', { mode: 'personal' });
+    const otherWorkerPath = '/sessions/' + otherWorkerSession.id;
+    const stoppedRequestId = randomUUID();
+    const stoppedAttempt = randomUUID();
+    // Model an in-flight reply owned by another worker, which has not yet observed the stop.
+    await admin.query(`INSERT INTO ${schema}.conversation_turns(session_id,request_id,request_hash,attempt_id)
+      VALUES($1,$2,'fixture-hash',$3)`, [otherWorkerSession.id, stoppedRequestId, stoppedAttempt]);
+    await admin.query(`INSERT INTO ${schema}.generation_locks(session_id,token,expires_at)
+      VALUES($1,$2,now() + interval '1 minute')`, [otherWorkerSession.id, stoppedAttempt]);
+    const otherWorkerStatus = otherWorkerPath + '/turns/' + stoppedRequestId;
+    assert.deepEqual(await retryLearner.json(otherWorkerStatus), { status: 'in-progress' });
+    assert.equal((await retryLearner.request(otherWorkerStatus, 'DELETE')).status, 204);
+    assert.deepEqual(await retryLearner.json(otherWorkerStatus), { status: 'interrupted', stopped: true });
+    const replacementReply = await terminal(await retryLearner.request(otherWorkerPath + '/messages', 'POST', {
+      requestId: randomUUID(), provider, content: 'Explain the rate of change of velocity.',
+    }));
+    assert.equal(replacementReply.type, 'done', JSON.stringify(replacementReply));
 
     const marker = 'END_OF_LEARNER_REQUEST_速度';
     const longPrompt = 'Explain the question at the end. ' + 'a'.repeat(7_300) + ' What does acceleration measure? ' + marker;

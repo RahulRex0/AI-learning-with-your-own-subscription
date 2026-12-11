@@ -99,6 +99,18 @@ test('extracts Word text and maps re-ordered PowerPoint slides to presentation p
   assert.equal(slides, '[Slide 1]\nAcceleration is change in velocity over time.\n\n[Slide 2]\nVelocity is displacement over time.');
 });
 
+test('extracts UTF-16 Office XML in either byte order', async () => {
+  const wordText = `\uFEFF<?xml version="1.0" encoding="UTF-16"?>
+    <w:document xmlns:w="${xmlns}/wordprocessingml/2006/main"><w:body>
+      <w:p><w:r><w:t>Température à 20 °C</w:t></w:r></w:p>
+    </w:body></w:document>`;
+  const littleEndian = Buffer.from(wordText, 'utf16le');
+  for (const xml of [littleEndian, Buffer.from(littleEndian).swap16()]) {
+    const document = Buffer.from(zipSync({ 'word/document.xml': xml }));
+    assert.equal(await extractMaterial(formatOwner, 'word', document, format('lesson.docx')), 'Température à 20 °C');
+  }
+});
+
 test('Office extraction rejects unsupported XML and bounds expanded selected parts', async () => {
   const document = `<w:document xmlns:w="${xmlns}/wordprocessingml/2006/main"><w:t>Plain text</w:t></w:document>`;
   await assert.rejects(extractMaterial(formatOwner, 'word', zip({ 'word/document.xml': '<!DOCTYPE document>' + document }), format('sample.docx')), { status: 422 });
