@@ -246,7 +246,6 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
         { type: 'simulation', title: 'Motion', kind: 'velocity' },
       ],
     });
-    if (configured) assert.match(studyExcerpts[0]?.excerpt ?? '', /Acceleration/);
     response.setHeader('content-type', 'text/event-stream');
     for (const text of [reply.slice(0, 51), reply.slice(51)]) delta(text);
     stop();
@@ -567,6 +566,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
       provider, content: 'Configured motion quiz', quizOptions: settings, materialIds: [material.id], sourceMode: 'materials',
     });
     assert.equal(first.type, 'done', JSON.stringify(first));
+    assert.match(upstreamRequests.at(-1)!.body, /Acceleration is the slope of the velocity graph/);
     assert.doesNotMatch(JSON.stringify(first), /Answer key that should stay private|A private model answer/);
     const firstQuiz = first.artifacts[0];
     const exportedQuiz = (await learner.json('/export')).artifacts.find((item: { id: string }) => item.id === firstQuiz.id);
@@ -588,7 +588,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     const secondQuestion = await lastStudyEvent(configuredPath, { provider, continueQuizId: firstQuiz.id, content: 'Next question' });
     assert.equal(secondQuestion.type, 'done', JSON.stringify(secondQuestion));
     const secondQuiz = secondQuestion.artifacts[0];
-    assert.match(upstreamRequests.at(-1)!.body, /Acceleration/);
+    assert.match(upstreamRequests.at(-1)!.body, /Acceleration is the slope of the velocity graph/);
     assert.doesNotMatch(upstreamRequests.at(-1)!.body, /Unrelated geometry notes|A triangle has three sides/);
     assert.deepEqual(secondQuiz.state.quizScope, firstQuiz.state.quizScope);
     assert.deepEqual(secondQuiz.state.quizRun, { id: runId, number: 2, options: settings });
@@ -599,6 +599,7 @@ test('PostgreSQL-backed study workflows, provider transport and account isolatio
     assert.equal(secondResult.artifact.state.quizOutcome, 'supported');
     const third = await lastStudyEvent(configuredPath, { provider, continueQuizId: secondQuiz.id, content: 'Next question' });
     assert.equal(third.type, 'done', JSON.stringify(third));
+    assert.match(upstreamRequests.at(-1)!.body, /Acceleration is the slope of the velocity graph/);
     const thirdQuiz = third.artifacts[0];
     await learner.json('/artifacts/' + thirdQuiz.id + '/quiz-summary', 409);
     const beforeReveal = (await learner.json('/export')).evidence.length;

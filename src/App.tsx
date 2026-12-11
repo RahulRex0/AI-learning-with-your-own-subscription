@@ -9,7 +9,7 @@ import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
-import { learnerMessageLimit, type Mode, type ProviderSelection } from '../shared/protocol'
+import { learnerMessageLimit, workspaceTitleLimit, type Mode, type ProviderSelection } from '../shared/protocol'
 import { artifactRevision, type ArtifactEdit } from '../shared/artifact-edit'
 import { flashcardOffer } from '../shared/flashcards'
 import { requestsWalkthrough } from '../shared/study-intent'
@@ -1414,7 +1414,7 @@ export function App() {
           await refresh()
           setModal(null)
         })
-      }}><label>Project name <input name="title" defaultValue={project.title} maxLength={140} required autoFocus /></label>
+      }}><label>Project name <input name="title" defaultValue={project.title} maxLength={workspaceTitleLimit} required autoFocus /></label>
         {deleteConfirmation && <p className="field-help">Deleting the project moves its sessions, files, and notes to your general workspace and removes project-specific mastery records.</p>}
         {dialogIssue && <p className="notice error" role="alert">{dialogIssue}</p>}
         <div className="dialog-actions"><button className="button danger" type="button" disabled={dialogBusy} onClick={() => {
@@ -1436,7 +1436,7 @@ export function App() {
       {modal === 'note' && <Dialog title={note ? 'Edit study note' : 'New study note'} wide closeDisabled={dialogBusy} onClose={() => setModal(null)}><form className="fields" onSubmit={event => {
         event.preventDefault()
         submitNote(event.currentTarget)
-      }}><label>Title <input name="title" defaultValue={noteDraft?.title} maxLength={140} required autoFocus readOnly={dialogBusy} /></label><label>Note <textarea name="content" defaultValue={noteDraft?.content} rows={9} maxLength={60000} placeholder="Write in Markdown…" readOnly={dialogBusy} /></label>
+      }}><label>Title <input name="title" defaultValue={noteDraft?.title} maxLength={workspaceTitleLimit} required autoFocus readOnly={dialogBusy} /></label><label>Note <textarea name="content" defaultValue={noteDraft?.content} rows={9} maxLength={60000} placeholder="Write in Markdown…" readOnly={dialogBusy} /></label>
         {note && <div className="note-study-actions" aria-label="Study from this note">
           <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'personal')}><BookOpen size={15} /> Study note</button>
           <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'flashcards')}><Layers size={15} /> Flashcards</button>
@@ -1458,7 +1458,7 @@ export function App() {
           await refresh()
           setModal(null)
         })
-      }}><label>Session name <input name="title" defaultValue={session.session.title} required maxLength={140} autoFocus /></label><label>Project <span className="select"><select name="project" defaultValue={session.session.projectId ?? ''}><option value="">No project</option>{data?.projects.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select><ChevronDown size={15} /></span></label><label className="check-field"><input type="checkbox" name="archived" defaultChecked={session.session.archived} /> Archive this session</label>
+      }}><label>Session name <input name="title" defaultValue={session.session.title} required maxLength={workspaceTitleLimit} autoFocus /></label><label>Project <span className="select"><select name="project" defaultValue={session.session.projectId ?? ''}><option value="">No project</option>{data?.projects.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select><ChevronDown size={15} /></span></label><label className="check-field"><input type="checkbox" name="archived" defaultChecked={session.session.archived} /> Archive this session</label>
         {session.session.parentSessionId && <button className="button" type="button" onClick={() => { const id = session.session.parentSessionId; setModal(null); if (id) void openSession(id) }}>Open parent session</button>}
         {dialogIssue && <p className="notice error" role="alert">{dialogIssue}</p>}
         <div className="dialog-actions"><button className="button danger" type="button" disabled={dialogBusy} onClick={() => {

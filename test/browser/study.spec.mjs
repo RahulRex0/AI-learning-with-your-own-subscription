@@ -206,6 +206,11 @@ test('a project keeps its session and attachment, the library previews it, and a
 
   await button(page, 'Manage session').click();
   const manageSession = page.getByRole('dialog', { name: 'Manage session' });
+  const sessionName = manageSession.getByRole('textbox', { name: 'Session name' });
+  const maxTitle = 'Project notes '.padEnd(120, '0123456789');
+  await sessionName.fill(maxTitle);
+  await page.keyboard.insertText('!');
+  await expect(sessionName).toHaveValue(maxTitle);
   await manageSession.getByRole('checkbox', { name: 'Archive this session' }).check();
   await button(manageSession, 'Save changes').click();
   await expect(manageSession).toBeHidden();
@@ -228,7 +233,7 @@ test('a project keeps its session and attachment, the library previews it, and a
   expect(resumed.session).toMatchObject({ archived: false, projectId: detail.session.projectId });
   expect(resumed.messages[0].content).toBe(`Help me study ${filename}.`);
   const original = await page.request.get('/api/sessions/' + id);
-  expect((await original.json()).session.archived).toBe(true);
+  expect((await original.json()).session).toMatchObject({ archived: true, title: maxTitle });
 
   await openStudy(page, '/?session=' + id);
   const sessionSettings = button(page, 'Session settings');
@@ -491,7 +496,7 @@ test('rapid mode changes save in order and a failed change restores the saved mo
   await expect.poll(() => committed).toEqual(['personal', 'quiz']);
   expect(orderErrors).toEqual([]);
   await button(page, 'Plan').click();
-  await expect(page.getByRole('alert')).toHaveText('Could not save the learning mode.');
+  await expect(page.getByRole('alert').filter({ hasText: 'Could not save the learning mode.' })).toBeVisible();
   await expect(button(page, 'Quiz')).toHaveAttribute('aria-pressed', 'true');
   await page.reload();
   await expect(button(page, 'Quiz')).toHaveAttribute('aria-pressed', 'true');

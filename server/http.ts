@@ -1,5 +1,6 @@
 import type { Response } from 'express';
 import { z } from 'zod';
+import { workspaceTitleLimit } from '../shared/protocol.js';
 import type { Account } from './auth.js';
 import { pool, sessionFields } from './db.js';
 
@@ -17,7 +18,7 @@ export function storageLimitError(error: unknown) {
 }
 
 export const uuid = z.string().uuid();
-export const title = z.string().trim().min(1).max(120);
+export const title = z.string().trim().min(1).max(workspaceTitleLimit);
 export const optionalId = uuid.nullable().optional();
 
 export function accountFrom(res: Response): Account {
