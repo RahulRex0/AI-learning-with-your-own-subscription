@@ -477,12 +477,18 @@ async function connectionRegistration(userId: string, selection: { connectionId?
   if (savedProfiles.some(({ profile }) => profile.revocationPendingAt !== undefined)) {
     throw new HttpError(409, 'Retry the pending ChatGPT disconnect before connecting another account.');
   }
-  if (selection.newConnection) return undefined;
+  const retryClientId = temporaryState(issuedDuringRetry, userId)?.clientId;
+  if (selection.newConnection) {
+    // Reuse a registration issued during the failed add-account attempt, without
+    // substituting a saved account whose reconnect attempt failed.
+    return retryClientId && !savedConnections.some(row => row.client_id === retryClientId)
+      ? { clientId: retryClientId, reconsent: false } : undefined;
+  }
   const saved = selection.connectionId
     ? savedProfiles.find(({ row }) => row.id === selection.connectionId)
     : savedProfiles.find(({ row }) => row.active);
   if (selection.connectionId && !saved) throw new HttpError(404, 'This ChatGPT connection was not found.');
-  const clientId = saved?.row.client_id ?? temporaryState(issuedDuringRetry, userId)?.clientId;
+  const clientId = saved?.row.client_id ?? retryClientId;
   return clientId ? {
     clientId, email: saved?.profile.email,
     reconsent: !!saved?.profile.credentials && !hasPlanAccess(saved.profile.credentials),
@@ -561,7 +567,7 @@ async function finishLogin(req: Request, res: Response, authorization: Authoriza
        RETURNING id,settings`, [name, subject, authorization.clientId]);
     const models = await saveAuthorization(db, account.id, authorization, { waitForLock: false, approveStudyContext });
     const saved = account.settings.provider;
-    if (models.length && !(saved?.id === 'chatgpt' && models.some(model => model.id === saved.model))) {
+    if (models.length && (!saved || (saved.id === 'chatgpt' && !models.some(model => model.id === saved.model)))) {
       await db.query("UPDATE users SET settings=jsonb_set(settings,'{provider}',$2::jsonb) WHERE id=$1",
         [account.id, JSON.stringify({ id: 'chatgpt', model: models[0].id })]);
     } else if (!models.length && saved?.id === 'chatgpt') {

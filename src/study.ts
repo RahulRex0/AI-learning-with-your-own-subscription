@@ -62,12 +62,18 @@ export function nextRetentionCheckTime(data: Workspace | undefined, now: number)
   }, Infinity) : Infinity
 }
 
-export function dueCards(data?: Workspace) {
-  if (!data) return []
+export function cardReviewSchedule(data: Workspace | undefined, now: number) {
+  let nextReviewAt = Infinity
+  if (!data) return { due: [], nextReviewAt }
   const scheduled = new Map(data.reviews.map(review => [`${review.artifactId}:${review.cardIndex}`, Date.parse(review.dueAt)]))
   const temporary = new Set(data.sessions.filter(session => session.temporary).map(session => session.id))
-  const now = Date.now()
-  return data.artifacts.flatMap(artifact => artifact.component.type === 'flashcards' && !temporary.has(artifact.sessionId)
-    ? artifact.component.cards.flatMap((card, index) => (scheduled.get(`${artifact.id}:${index}`) ?? 0) <= now ? [{ artifact, card, index }] : [])
+  const due = data.artifacts.flatMap(artifact => artifact.component.type === 'flashcards' && !temporary.has(artifact.sessionId)
+    ? artifact.component.cards.flatMap((card, index) => {
+      const dueAt = scheduled.get(`${artifact.id}:${index}`) ?? 0
+      if (dueAt <= now) return [{ artifact, card, index }]
+      if (dueAt < nextReviewAt) nextReviewAt = dueAt
+      return []
+    })
     : [])
+  return { due, nextReviewAt }
 }

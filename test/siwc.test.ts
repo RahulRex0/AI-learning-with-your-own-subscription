@@ -102,6 +102,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   const revokedClients: string[] = [];
   let refreshCount = 0;
   let codeExchanges = 0;
+  let rejectCode = false;
   let inferenceCount = 0;
   const inferenceResponses: Response[] = [];
   const inferenceSignals: (AbortSignal | null | undefined)[] = [];
@@ -149,6 +150,7 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
       assert.equal(form.get('code'), 'mock-code');
       assert.equal(form.get('redirect_uri'), authorization.searchParams.get('redirect_uri'));
       assert.equal(createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url'), authorization.searchParams.get('code_challenge'));
+      if (rejectCode) return Response.json({ error: 'invalid_grant' }, { status: 400 });
       const idToken = await new SignJWT({ email: codeEmail, name: 'Fixture Student', nonce: authorization.searchParams.get('nonce') })
         .setProtectedHeader({ alg: 'RS256', kid: 'siwc-fixture' }).setIssuer(issuer).setAudience(codeClientId).setSubject(codeSubject)
         .setIssuedAt().setExpirationTime('1 hour').sign(privateKey);
@@ -261,6 +263,37 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
   returningCallback.searchParams.set('code', 'mock-code');
   assert.equal((await requester(returningCallback)).status, 200);
   assert.equal((await (await request('/siwc')).json()).connection.contextApproved, true);
+
+  await t.test('reuses the issued registration when adding another ChatGPT account is retried', async () => {
+    const addAccount = { method: 'POST', body: { newConnection: true } };
+    codeClientId = secondClientId;
+    rejectCode = true;
+    try {
+      const first = await request('/siwc/start', addAccount);
+      assert.equal(first.status, 200);
+      authorization = new URL((await first.json()).authorizationUrl);
+      assert.equal(authorization.searchParams.get('client_id'), 'dynamic_agent_client');
+      const failed = new URL(authorization.searchParams.get('redirect_uri')!);
+      failed.searchParams.set('state', authorization.searchParams.get('state')!);
+      failed.searchParams.set('code', 'mock-code');
+      failed.searchParams.set('client_id', codeClientId);
+      assert.equal((await requester(failed)).status, 400);
+      assert.equal((await (await request('/siwc')).json()).connection.id, connectionId);
+
+      const retry = await request('/siwc/start', addAccount);
+      assert.equal(retry.status, 200);
+      try {
+        const retryUrl = new URL((await retry.json()).authorizationUrl);
+        assert.equal(retryUrl.searchParams.get('client_id'), secondClientId);
+        assert.notEqual(retryUrl.searchParams.get('state'), authorization.searchParams.get('state'));
+      } finally {
+        await request('/siwc/cancel', { method: 'POST' });
+      }
+    } finally {
+      rejectCode = false;
+      codeClientId = clientId;
+    }
+  });
 
   const { rows: [record] } = await pool.query('SELECT user_id, client_id, sealed_profile FROM siwc_connections WHERE id=$1', [connectionId]);
   assert.ok(!record.sealed_profile.includes('mock-access'));
@@ -787,13 +820,20 @@ test('ChatGPT plan requires workspace approval and streams without API-key fallb
     assert.ok(workspace.sessions.some((session: { id: string }) => session.id === sessionId));
     assert.equal(await usersCount(), before);
 
+    const previousProvider = { id: 'openai', model: 'fixture-model', credentialSource: 'user' };
+    const saved = await requester(base + '/api/settings', {
+      method: 'PATCH', headers: { Origin: origin, 'Content-Type': 'application/json', Cookie: linkedSession },
+      body: JSON.stringify({ provider: previousProvider }),
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual((await saved.json()).provider, previousProvider);
     const signedOut = await browser('/auth/logout', { cookie: linkedSession, body: {} });
     assert.equal(signedOut.status, 204);
     const { cookie: signedIn } = await complete(await authorize({ cookie: registration, expectedClientId: codeClientId }));
     const returning = await (await browser('/workspace', { cookie: signedIn })).json();
     assert.equal(returning.user.id, account.id);
     assert.equal(returning.user.chatgptLinked, true);
-    assert.equal(returning.settings.provider.id, 'chatgpt');
+    assert.deepEqual(returning.settings.provider, previousProvider);
     assert.ok(returning.sessions.some((session: { id: string }) => session.id === sessionId));
     assert.equal(await usersCount(), before);
 

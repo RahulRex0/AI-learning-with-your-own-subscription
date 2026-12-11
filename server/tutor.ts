@@ -638,7 +638,9 @@ function stripConflictingVerdict(text: string, passed: boolean): string {
 
 function gradeNumericalAnswer(grading: NonNullable<TutorInput['answerQuiz']>): TutorReply | undefined {
   if (grading.questionType !== 'numerical' || !grading.expectedAnswer) return undefined;
-  if (/±|\b(?:approximate(?:ly|ion)?|tolerance|range|round(?:ed|ing)?)\b/iu.test(`${grading.question} ${grading.expectedAnswer}`)) return undefined;
+  const requirements = `${grading.question} ${grading.expectedAnswer}`;
+  if (/±|\b(?:approximate(?:ly|ion)?|tolerance|range|round(?:ed|ing)?)\b/iu.test(requirements)
+    || /\b(?:significant (?:figures?|digits?)|sig[ .-]*figs?|decimal places?)\b/iu.test(requirements)) return undefined;
   const expectedText = grading.expectedAnswer.trim().split(/\.(?=\s|$)|[!?;\n]/u, 1)[0];
   const parseQuantity = (text: string) => {
     const value = text.normalize('NFKC').replaceAll('−', '-').trim().replace(/\.$/u, '');

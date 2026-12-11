@@ -9,7 +9,7 @@ import ReactMarkdown from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
-import { learnerMessageLimit, type Mode, type ProviderSelection } from '../shared/protocol'
+import { learnerMessageLimit, workspaceTitleLimit, type Mode, type ProviderSelection } from '../shared/protocol'
 import { artifactRevision, type ArtifactEdit } from '../shared/artifact-edit'
 import { flashcardOffer } from '../shared/flashcards'
 import { requestsWalkthrough } from '../shared/study-intent'
@@ -26,7 +26,7 @@ import { KnowledgeEvidence } from './KnowledgeEvidence'
 import { Preferences, type PreferencesTab } from './Preferences'
 import { AccountForm } from './AccountForm'
 import { ChatGPTApprovalDialog } from './ChatGPTApprovalDialog'
-import { dueCards, dueRetentionChecks, modeInfo, modeOrder, nextRetentionCheckTime, physicsExample, retentionCheckDue, starters, tones } from './study'
+import { cardReviewSchedule, dueRetentionChecks, modeInfo, modeOrder, nextRetentionCheckTime, physicsExample, retentionCheckDue, starters, tones } from './study'
 import { useMobileNavigation } from './useMobileNavigation'
 import { useMobileWorkspace } from './useMobileWorkspace'
 import { clearDraft, fingerprintRequest, forgetTurn, newRequestId, pendingTurns, readDraft, saveDraft, saveTurn, type ComposerDraft, type DraftEntry } from './retry-state'
@@ -121,7 +121,7 @@ async function checkTurn(sessionId: string, requestId: string, isCurrent = () =>
 
 export function App() {
   const [data, setData] = useState<Workspace>()
-  const [retentionClock, setRetentionClock] = useState(Date.now)
+  const [reviewClock, setReviewClock] = useState(Date.now)
   const [view, setView] = useState<View>('study')
   const [projectId, setProjectId] = useState<string>()
   const [viewProjectId, setViewProjectId] = useState<string>()
@@ -174,6 +174,7 @@ export function App() {
   const [guestAvailable, setGuestAvailable] = useState<boolean>()
   const [showJumpToLatest, setShowJumpToLatest] = useState(false)
   const loadingSession = useRef(0)
+  const modeSaves = useRef(new Map<string, Promise<Mode>>())
   const sending = useRef<AbortController | null>(null)
   const sendingTurn = useRef<{ sessionId: string; requestId: string; stopping?: Promise<boolean> }>(null)
   const sessionCreation = useRef<string>(undefined)
@@ -224,9 +225,10 @@ export function App() {
   const planEffort = selection?.reasoningEffort && planEfforts?.includes(selection.reasoningEffort)
     ? selection.reasoningEffort
     : undefined
-  const dueRetention = dueRetentionChecks(data, retentionClock)
-  const nextRetentionCheck = nextRetentionCheckTime(data, retentionClock)
-  const dueCount = dueCards(data).length + dueRetention.length
+  const dueRetention = dueRetentionChecks(data, reviewClock)
+  const { due: dueCards, nextReviewAt } = cardReviewSchedule(data, reviewClock)
+  const nextReview = Math.min(nextReviewAt, nextRetentionCheckTime(data, reviewClock))
+  const dueCount = dueCards.length + dueRetention.length
   const current = modeInfo[mode]
   const currentSessionId = session?.session.id
   const hasReasoning = Boolean(reasoningSummary.trim())
@@ -238,17 +240,17 @@ export function App() {
   }), [value, linked, files.length, mode, quizOptions, sourcesOnly, search, searchQuery, projectId, currentSessionId, draftParentId, temporaryDraft, teachingReviewConceptId, selection])
 
   useEffect(() => {
-    if (!Number.isFinite(nextRetentionCheck)) return
-    const update = () => setRetentionClock(Date.now())
+    if (!Number.isFinite(nextReview)) return
+    const update = () => setReviewClock(Date.now())
     // Browser timers have a signed 32-bit limit. Longer waits get rescheduled when this timer fires.
-    const delay = Math.min(2_147_483_647, Math.max(0, nextRetentionCheck - Date.now()))
+    const delay = Math.min(2_147_483_647, Math.max(0, nextReview - Date.now()))
     const timer = window.setTimeout(update, delay)
     window.addEventListener('focus', update)
     return () => {
       window.clearTimeout(timer)
       window.removeEventListener('focus', update)
     }
-  }, [nextRetentionCheck, retentionClock])
+  }, [nextReview, reviewClock])
 
   useEffect(() => {
     if (draftAccountId && !loading) saveDraft(draftAccountId, currentSessionId, composerDraft, currentSessionId ? undefined : sessionCreation.current)
@@ -497,6 +499,7 @@ export function App() {
     if (sending.current) return false
     const request = ++loadingSession.current
     try {
+      await modeSaves.current.get(id)
       const response = await api<SessionDetail>(`/sessions/${id}`)
       if (request !== loadingSession.current || sending.current) return false
       followLatest()
@@ -538,13 +541,32 @@ export function App() {
   async function switchMode(next: Mode) {
     if (sending.current || mode === next) return
     if (next !== 'adaptive' && teachingReviewConceptId) cancelRetentionCheck()
+    setIssue('')
     setMode(next)
     if (!session || view !== 'study') return
-    try {
-      const updated = await api<Session>(`/sessions/${session.session.id}`, 'PATCH', { mode: next })
-      setSession(previous => previous?.session.id === updated.id ? { ...previous, session: updated } : previous)
-      setData(previous => previous ? { ...previous, sessions: previous.sessions.map(item => item.id === updated.id ? updated : item) } : previous)
-    } catch (error) { setIssue((error as Error).message) }
+    const id = session.session.id
+    const request = loadingSession.current
+    const previousSave = modeSaves.current.get(id) ?? Promise.resolve(session.session.mode)
+    const save = previousSave.then(async confirmed => {
+      try {
+        const updated = await api<Session>(`/sessions/${id}`, 'PATCH', { mode: next })
+        const applyMode = (item: Session) => item.id === id ? {
+          ...item, mode: updated.mode, updatedAt: item.updatedAt > updated.updatedAt ? item.updatedAt : updated.updatedAt,
+        } : item
+        setSession(previous => previous?.session.id === id ? { ...previous, session: applyMode(previous.session) } : previous)
+        setData(previous => previous ? { ...previous, sessions: previous.sessions.map(applyMode) } : previous)
+        return updated.mode
+      } catch (error) {
+        if (modeSaves.current.get(id) === save && loadingSession.current === request) {
+          setMode(confirmed)
+          setIssue((error as Error).message)
+        }
+        return confirmed
+      }
+    })
+    modeSaves.current.set(id, save)
+    await save
+    if (modeSaves.current.get(id) === save) modeSaves.current.delete(id)
   }
 
   function materialUploadId(file: File, sessionId?: string) {
@@ -652,6 +674,7 @@ export function App() {
         putSessionInUrl(created.id)
       }
       const activeId = active.session.id
+      await modeSaves.current.get(activeId)
       if (plan?.sessionId === activeId && savedPlan?.state.completed !== plan.state.completed) {
         await artifactQueue.finish(plan.id)
       }
@@ -869,6 +892,7 @@ export function App() {
       if (!quiz) throw new Error('Open the original quiz session to continue.')
       if (detail?.session.id !== quiz.sessionId) {
         const request = ++loadingSession.current
+        await modeSaves.current.get(quiz.sessionId)
         const response = await api<SessionDetail>(`/sessions/${quiz.sessionId}`)
         if (request !== loadingSession.current || sending.current) return
         detail = rememberArtifacts(response)
@@ -1302,7 +1326,7 @@ export function App() {
               {issue && <div className="page-notice"><p className="notice error" role="alert">{issue}</p></div>}
               {data && <Library key={`${view}:${scopedProjectId}`} view={view} data={data} project={project}
                 openSession={id => void openSession(id)} openArtifact={openArtifact} openMaterial={item => void showMaterial(item)} openNote={showNote}
-                openKnowledge={item => { setSelectedConcept(item); showModal('knowledge') }} dueRetention={dueRetention} checkRetention={startRetentionCheck}
+                openKnowledge={item => { setSelectedConcept(item); showModal('knowledge') }} dueCards={dueCards} dueRetention={dueRetention} checkRetention={startRetentionCheck}
                 openExample={openExample} upload={items => void addLibraryFiles(items)} importDeck={file => void importDeck(file)} />}
             </>}
           </div>
@@ -1362,7 +1386,7 @@ export function App() {
         </div>
       </Dialog>}
       {modal === 'knowledge' && concept && <Dialog title={concept.concept} wide onClose={() => setModal(null)}>
-        <KnowledgeEvidence key={concept.id} concept={concept} retentionDue={retentionCheckDue(concept, retentionClock)} onChanged={async () => { await refresh() }} onRemoved={() => setModal(null)}
+        <KnowledgeEvidence key={concept.id} concept={concept} retentionDue={retentionCheckDue(concept, reviewClock)} onChanged={async () => { await refresh() }} onRemoved={() => setModal(null)}
           onRetentionCheck={data?.settings.memoryEnabled ? () => startRetentionCheck(concept) : undefined}
           onPractice={studyMode => {
             newSession(concept.projectId ?? undefined, studyMode)
@@ -1390,7 +1414,7 @@ export function App() {
           await refresh()
           setModal(null)
         })
-      }}><label>Project name <input name="title" defaultValue={project.title} maxLength={140} required autoFocus /></label>
+      }}><label>Project name <input name="title" defaultValue={project.title} maxLength={workspaceTitleLimit} required autoFocus /></label>
         {deleteConfirmation && <p className="field-help">Deleting the project moves its sessions, files, and notes to your general workspace and removes project-specific mastery records.</p>}
         {dialogIssue && <p className="notice error" role="alert">{dialogIssue}</p>}
         <div className="dialog-actions"><button className="button danger" type="button" disabled={dialogBusy} onClick={() => {
@@ -1412,7 +1436,7 @@ export function App() {
       {modal === 'note' && <Dialog title={note ? 'Edit study note' : 'New study note'} wide closeDisabled={dialogBusy} onClose={() => setModal(null)}><form className="fields" onSubmit={event => {
         event.preventDefault()
         submitNote(event.currentTarget)
-      }}><label>Title <input name="title" defaultValue={noteDraft?.title} maxLength={140} required autoFocus readOnly={dialogBusy} /></label><label>Note <textarea name="content" defaultValue={noteDraft?.content} rows={9} maxLength={60000} placeholder="Write in Markdown…" readOnly={dialogBusy} /></label>
+      }}><label>Title <input name="title" defaultValue={noteDraft?.title} maxLength={workspaceTitleLimit} required autoFocus readOnly={dialogBusy} /></label><label>Note <textarea name="content" defaultValue={noteDraft?.content} rows={9} maxLength={60000} placeholder="Write in Markdown…" readOnly={dialogBusy} /></label>
         {note && <div className="note-study-actions" aria-label="Study from this note">
           <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'personal')}><BookOpen size={15} /> Study note</button>
           <button className="button" type="button" disabled={dialogBusy} onClick={event => submitNote(event.currentTarget.form, 'flashcards')}><Layers size={15} /> Flashcards</button>
@@ -1434,7 +1458,7 @@ export function App() {
           await refresh()
           setModal(null)
         })
-      }}><label>Session name <input name="title" defaultValue={session.session.title} required maxLength={140} autoFocus /></label><label>Project <span className="select"><select name="project" defaultValue={session.session.projectId ?? ''}><option value="">No project</option>{data?.projects.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select><ChevronDown size={15} /></span></label><label className="check-field"><input type="checkbox" name="archived" defaultChecked={session.session.archived} /> Archive this session</label>
+      }}><label>Session name <input name="title" defaultValue={session.session.title} required maxLength={workspaceTitleLimit} autoFocus /></label><label>Project <span className="select"><select name="project" defaultValue={session.session.projectId ?? ''}><option value="">No project</option>{data?.projects.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select><ChevronDown size={15} /></span></label><label className="check-field"><input type="checkbox" name="archived" defaultChecked={session.session.archived} /> Archive this session</label>
         {session.session.parentSessionId && <button className="button" type="button" onClick={() => { const id = session.session.parentSessionId; setModal(null); if (id) void openSession(id) }}>Open parent session</button>}
         {dialogIssue && <p className="notice error" role="alert">{dialogIssue}</p>}
         <div className="dialog-actions"><button className="button danger" type="button" disabled={dialogBusy} onClick={() => {

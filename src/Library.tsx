@@ -2,7 +2,7 @@ import { ArrowUpRight, BookOpen, CalendarClock, Clock3, FileText, Layers, LineCh
 import { useEffect, useState } from 'react'
 import { studyFileAccept } from '../shared/uploads'
 import { api, type Artifact, type Knowledge, type Material, type Note, type Project, type Session, type Workspace } from './api'
-import { dueCards, formatDate, masteryStatusLabels, modeInfo } from './study'
+import { formatDate, masteryStatusLabels, modeInfo, type cardReviewSchedule } from './study'
 
 interface Props {
   view: 'library' | 'reviews' | 'history' | 'project'
@@ -13,6 +13,7 @@ interface Props {
   openMaterial: (material: Material) => void
   openNote: (note?: Note) => void
   openKnowledge: (concept: Knowledge) => void
+  dueCards: ReturnType<typeof cardReviewSchedule>['due']
   dueRetention: Knowledge[]
   checkRetention: (concept: Knowledge) => void
   openExample: () => void
@@ -20,7 +21,7 @@ interface Props {
   importDeck: (file: File) => void
 }
 
-export function Library({ view, data, project, openSession, openArtifact, openMaterial, openNote, openKnowledge, dueRetention, checkRetention, openExample, upload, importDeck }: Props) {
+export function Library({ view, data, project, openSession, openArtifact, openMaterial, openNote, openKnowledge, dueCards, dueRetention, checkRetention, openExample, upload, importDeck }: Props) {
   const [query, setQuery] = useState('')
   const [includeArchived, setIncludeArchived] = useState(false)
   const [searchResult, setSearchResult] = useState<{ term: string; sessions: Session[] }>()
@@ -48,7 +49,6 @@ export function Library({ view, data, project, openSession, openArtifact, openMa
   const materials = data.materials.filter(material => (view !== 'project' || material.projectId === projectId) && matches(material.name))
   const scopedSessionIds = new Set(data.sessions.filter(inScope).map(session => session.id))
   const decks = data.artifacts.filter(artifact => (view !== 'project' || scopedSessionIds.has(artifact.sessionId)) && ['flashcards', 'roadmap'].includes(artifact.component.type) && matches(artifact.component.title))
-  const due = dueCards(data)
   const title = { library: 'Study library', reviews: 'Revision queue', history: 'Session history', project: project?.title ?? 'Project' }[view]
   const summary = { library: 'Find the study materials, decks, roadmaps, and notes you have saved.', reviews: 'Review due cards, check retention, and revisit concepts that need practice.', history: 'Search and resume your previous study sessions.', project: 'Keep related sessions and study materials in one place.' }[view]
 
@@ -85,7 +85,7 @@ export function Library({ view, data, project, openSession, openArtifact, openMa
         </button>)}
       </div>}
       <div className="list-section"><h2>Due cards</h2>
-        {due.length ? due.map(({ artifact, card, index }) => <button className="library-row" key={`${artifact.id}:${index}`} onClick={() => openArtifact(artifact, index)}><Clock3 size={19} /><span><strong>{card.front}</strong><small>{artifact.component.title}</small></span><ArrowUpRight size={16} /></button>) : <p className="empty-line">You’re caught up. New and due cards will appear here.</p>}
+        {dueCards.length ? dueCards.map(({ artifact, card, index }) => <button className="library-row" key={`${artifact.id}:${index}`} onClick={() => openArtifact(artifact, index)}><Clock3 size={19} /><span><strong>{card.front}</strong><small>{artifact.component.title}</small></span><ArrowUpRight size={16} /></button>) : <p className="empty-line">You’re caught up. New and due cards will appear here.</p>}
       </div>
       <div className="list-section"><h2>Knowledge progress</h2>
         {data.knowledge.length ? data.knowledge.map(concept => <button type="button" className="library-row knowledge-row" key={concept.id} onClick={() => openKnowledge(concept)}>

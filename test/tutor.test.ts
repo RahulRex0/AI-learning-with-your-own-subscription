@@ -310,9 +310,13 @@ test('a clear numerical mismatch fails even when the model might give an incorre
     if (original === undefined) delete process.env.OLLAMA_BASE_URL;
     else process.env.OLLAMA_BASE_URL = original;
   });
-  const fetchFixture = t.mock.method(globalThis, 'fetch', async () => {
+  const fetchFixture = t.mock.method(globalThis, 'fetch', async (_request: string | URL | Request, options?: RequestInit) => {
+    const { messages } = JSON.parse(String(options?.body));
+    const { quizSubmission } = JSON.parse(messages.at(-1).content);
+    const requiresPrecision = quizSubmission.question.includes('significant figures');
     return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({
-      text: 'The conversion is equivalent.', activity: 'assessing', components: [], assessment: { outcome: 'correct' },
+      text: requiresPrecision ? 'Write the value with three significant figures.' : 'The conversion is equivalent.',
+      activity: 'assessing', components: [], assessment: { outcome: requiresPrecision ? 'partial' : 'correct' },
     }) } }] });
   });
   const grading = { question: 'What is the net force?', concept: 'Force', questionType: 'numerical' as const, expectedAnswer: '6 N. Multiply mass and acceleration.' };
@@ -328,6 +332,13 @@ test('a clear numerical mismatch fails even when the model might give an incorre
   const equivalent = await grade('6000 mN');
   assert.equal(equivalent.assessment?.score, 100);
   assert.equal(fetchFixture.mock.callCount(), 1);
+  const precision = await runTutor({
+    mode: 'quiz', provider, messages: [{ role: 'user', content: '6 N' }],
+    answerQuiz: { ...grading, question: 'Give the net force to three significant figures.', expectedAnswer: '6.00 N', answer: '6 N' },
+  });
+  assert.equal(precision.assessment?.score, 50);
+  assert.match(precision.text, /three significant figures/u);
+  assert.equal(fetchFixture.mock.callCount(), 2);
 });
 
 test('requested calculations recover from one formula-only local reply and report an unfinished retry', async (t) => {

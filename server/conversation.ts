@@ -373,7 +373,7 @@ conversationRoutes.post('/sessions/:id/messages',
         ?? (!payload.search && teachingReview?.scope?.sourceMode === 'materials' ? 'materials' : payload.sourceMode);
       const materialIds = questionScope?.materialIds ?? savedReviewScope?.materialIds ?? payload.materialIds;
       const savedSourcesOnly = sourceMode === 'materials' && materialIds.length > 0
-        && Boolean(quiz?.teachingAction || walkthroughCheck || savedReviewScope);
+        && Boolean(questionScope || savedReviewScope);
       const materialScope = savedSourcesOnly ? 'saved' : teachingReview && sourceMode === 'materials' && payload.materialIds.length ? 'selected' : 'context';
       if (payload.search && sourceMode === 'materials' && !questionScope && !written) {
         throw new HttpError(422, 'Choose mixed sources before enabling web research.');
@@ -560,7 +560,7 @@ conversationRoutes.post('/sessions/:id/messages',
                 verificationDueAt: teachingAction.verificationDueAt,
               };
               artifactState = {
-                quizScope: { sourceMode, materialIds: adaptive && sourceMode === 'materials' ? materials.map(item => item.id) : materialIds },
+                quizScope: { sourceMode, materialIds: sourceMode === 'materials' ? materials.map(item => item.id) : materialIds },
                 ...(quizRun ? { quizRun, quizTopic: quiz?.topic ?? component.title } : {}),
                 ...(adaptive ? { adaptive } : {}),
               };

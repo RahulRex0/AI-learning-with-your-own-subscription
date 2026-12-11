@@ -206,6 +206,11 @@ test('a project keeps its session and attachment, the library previews it, and a
 
   await button(page, 'Manage session').click();
   const manageSession = page.getByRole('dialog', { name: 'Manage session' });
+  const sessionName = manageSession.getByRole('textbox', { name: 'Session name' });
+  const maxTitle = 'Project notes '.padEnd(120, '0123456789');
+  await sessionName.fill(maxTitle);
+  await page.keyboard.insertText('!');
+  await expect(sessionName).toHaveValue(maxTitle);
   await manageSession.getByRole('checkbox', { name: 'Archive this session' }).check();
   await button(manageSession, 'Save changes').click();
   await expect(manageSession).toBeHidden();
@@ -228,7 +233,7 @@ test('a project keeps its session and attachment, the library previews it, and a
   expect(resumed.session).toMatchObject({ archived: false, projectId: detail.session.projectId });
   expect(resumed.messages[0].content).toBe(`Help me study ${filename}.`);
   const original = await page.request.get('/api/sessions/' + id);
-  expect((await original.json()).session.archived).toBe(true);
+  expect((await original.json()).session).toMatchObject({ archived: true, title: maxTitle });
 
   await openStudy(page, '/?session=' + id);
   const sessionSettings = button(page, 'Session settings');
@@ -453,6 +458,51 @@ test('the same saved study plan guides the next lesson after a mode change and r
   expect(detail.artifacts.filter(artifact => artifact.component.type === 'quiz')).toHaveLength(0);
 });
 
+test('rapid mode changes save in order and a failed change restores the saved mode', async ({ page, baseURL }) => {
+  const created = await page.request.post('/api/sessions', { headers: { origin: baseURL }, data: { title: 'Learning modes' } });
+  expect(created.status()).toBe(201);
+  const { id } = await created.json();
+  const path = '/api/sessions/' + id;
+  await openStudy(page, '/?session=' + id);
+
+  const firstStarted = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const committed = [];
+  const orderErrors = [];
+  await page.route(path, async route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    const { mode } = route.request().postDataJSON();
+    if (mode === 'personal') {
+      firstStarted.resolve();
+      await releaseFirst.promise;
+    } else if (mode === 'quiz' && !committed.includes('personal')) {
+      orderErrors.push(mode);
+    } else if (mode === 'plan') {
+      return route.fulfill({ status: 503, json: { error: 'Could not save the learning mode.' } });
+    }
+    const response = await route.fetch();
+    if (response.ok()) committed.push(mode);
+    await route.fulfill({ response });
+  });
+
+  try {
+    await button(page, 'Personal Study').click();
+    await firstStarted.promise;
+    await button(page, 'Quiz').click();
+    await expect(button(page, 'Quiz')).toHaveAttribute('aria-pressed', 'true');
+  } finally {
+    releaseFirst.resolve();
+  }
+  await expect.poll(() => committed).toEqual(['personal', 'quiz']);
+  expect(orderErrors).toEqual([]);
+  await button(page, 'Plan').click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Could not save the learning mode.' })).toBeVisible();
+  await expect(button(page, 'Quiz')).toHaveAttribute('aria-pressed', 'true');
+  await page.reload();
+  await expect(button(page, 'Quiz')).toHaveAttribute('aria-pressed', 'true');
+  expect((await sessionDetail(page)).session.mode).toBe('quiz');
+});
+
 test('an Adaptive Study answer asking for help opens a walkthrough without awarding mastery', async ({ page }) => {
   await openStudy(page);
   await submit(page, 'Quiz me on binary search');
@@ -546,6 +596,32 @@ test('a scheduled retention check appears while the revision queue stays open', 
   await page.clock.fastForward(61_000);
   await expect(check).toBeVisible();
   await expect(revisionQueue.locator('.nav-count')).toHaveText('1');
+});
+
+test('a scheduled flashcard appears while the revision queue stays open', async ({ page, baseURL }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  const headers = { origin: baseURL };
+  const deck = await page.request.post('/api/decks/import', { headers, data: {
+    title: 'Capital cities', text: 'Capital of France?\tParis',
+  } });
+  expect(deck.status()).toBe(201);
+  const { artifact } = await deck.json();
+  const review = await page.request.post(`/api/artifacts/${artifact.id}/review`, { headers, data: {
+    cardIndex: 0, rating: 'again', revision: 0,
+  } });
+  expect(review.ok()).toBe(true);
+  const { dueAt } = await review.json();
+
+  await openStudy(page);
+  const queue = page.getByRole('button', { name: /^Revision queue/u });
+  await queue.click();
+  const card = page.getByRole('button', { name: /Capital of France\?/u });
+  await expect(card).toHaveCount(0);
+  await expect(queue.locator('.nav-count')).toHaveCount(0);
+  await page.clock.fastForward(Date.parse(dueAt) - now + 5_000);
+  await expect(card).toBeVisible();
+  await expect(queue.locator('.nav-count')).toHaveText('1');
 });
 
 test('the revision queue sends a saved retention draft for the correct project concept', async ({ page }) => {

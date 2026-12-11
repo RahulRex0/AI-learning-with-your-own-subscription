@@ -102,7 +102,11 @@ async function readEntry(archive, entry, remaining) {
     if (size > Math.min(maxXmlBytes, remaining)) throw new Error('An Office document piece exceeds the text-processing limit.');
     chunks.push(chunk);
   }
-  return { size, xml: new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)) };
+  const bytes = Buffer.concat(chunks, size);
+  let encoding = 'utf-8';
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+  return { size, xml: new TextDecoder(encoding, { fatal: true }).decode(bytes) };
 }
 
 function slideOrder(manifest, relationships) {

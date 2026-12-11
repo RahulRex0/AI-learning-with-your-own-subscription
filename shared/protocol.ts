@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const learnerMessageLimit = 16_000;
+export const workspaceTitleLimit = 120;
 
 export const modes = ['adaptive', 'personal', 'flashcards', 'plan', 'quiz'] as const;
 export const modeSchema = z.enum(modes);
